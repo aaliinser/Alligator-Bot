@@ -29,10 +29,68 @@ jobs:
       - name: Run signal bot
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           ENABLE_D1: "false"
           EXCLUDE_EURAUD: "false"
-        run: python telegram_meanrev_bot.py
+        run: |
+          python3 - <<'PYEOF'
+          import json
+          import os
+          import subprocess
+          import sys
+          import urllib.request
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  return None
+
+          def check(condition):
+              if not condition:
+                  raise ValueError()
+
+          def main():
+              token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+              check(bool(token))
+              opener = urllib.request.build_opener(NoRedirect())
+
+              def call(method, payload=None):
+                  req = urllib.request.Request(
+                      "https://api.telegram.org/bot" + token + "/" + method,
+                      data=json.dumps(payload or {}).encode("utf-8"),
+                      headers={"Content-Type": "application/json"},
+                  )
+                  with opener.open(req, timeout=20) as response:
+                      data = json.load(response)
+                  check(data.get("ok") is True)
+                  return data["result"]
+
+              bot = call("getMe")
+              bot_id = bot.get("id")
+              check(type(bot_id) is int and bot_id > 0 and bot.get("is_bot") is True
+                    and str(bot.get("username", "")).casefold() == "gazatetrisbot")
+              channel = call("getChat", {"chat_id": "@gazaTetris"})
+              channel_id = channel.get("id")
+              check(type(channel_id) is int and channel_id < -1000000000000
+                    and channel.get("type") == "channel"
+                    and str(channel.get("username", "")).casefold() == "gazatetris")
+              member = call("getChatMember", {"chat_id": channel_id, "user_id": bot_id})
+              check(member.get("status") == "administrator" and member.get("can_post_messages") is True
+                    and (member.get("user") or {}).get("id") == bot_id)
+              print("Telegram public channel preflight: PASS", flush=True)
+              env = os.environ.copy()
+              env["TELEGRAM_CHAT_ID"] = str(channel_id)
+              completed = subprocess.run([sys.executable, "telegram_meanrev_bot.py"], env=env, capture_output=True)
+              if completed.returncode != 0:
+                  print("Signal bot: FAIL")
+                  return 1
+              print("Signal bot: PASS")
+              return 0
+
+          try:
+              sys.exit(main())
+          except Exception:
+              print("Telegram public channel preflight or launch: FAIL")
+              sys.exit(1)
+          PYEOF
 
       - name: Commit updated state file
         run: |

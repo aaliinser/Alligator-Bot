@@ -25,7 +25,7 @@ jobs:
           import urllib.request
 
           DIGEST = "27d09269b55769a49ca77e2830ab345710f6d77d50d80af8794714d88e8bed41"
-          EXPECTED_BOT = "aligazaiewbot"
+          EXPECTED_BOT = "gazatetrisbot"
 
           class NoRedirect(urllib.request.HTTPRedirectHandler):
               def redirect_request(self, req, fp, code, msg, headers, newurl):

@@ -10,86 +10,74 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Run non-posting Telegram checks
+      - name: Run non-posting private Telegram checks
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: |
           python3 - <<'PYEOF'
+          import hashlib
+          import hmac
           import json
           import os
+          import re
           import sys
           import urllib.request
 
-          API_HOST = "api.telegram.org"
+          DIGEST = "27d09269b55769a49ca77e2830ab345710f6d77d50d80af8794714d88e8bed41"
+          EXPECTED_BOT = "aligazaiewbot"
 
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  return None
 
           def call(method, token, payload=None):
-              body = None if payload is None else json.dumps(payload).encode("utf-8")
-              req = urllib.request.Request(
-                  "https://" + API_HOST + "/bot" + token + "/" + method,
-                  data=body,
-                  headers={"Content-Type": "application/json"},
-              )
-              with urllib.request.urlopen(req, timeout=20) as resp:
-                  return json.loads(resp.read().decode("utf-8"))
+              url = "https://api.telegram.org/bot" + token + "/" + method
+              body = json.dumps(payload or {}).encode("utf-8")
+              req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
+              with urllib.request.build_opener(NoRedirect()).open(req, timeout=20) as resp:
+                  data = json.load(resp)
+              if data.get("ok") is not True:
+                  raise ValueError()
+              return data["result"]
 
+          def check(name, passed):
+              print("CHECK", name + ":", "PASS" if passed else "FAIL")
+              if not passed:
+                  raise ValueError()
 
           def main():
               token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
-              chat = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
-              if not token or not chat:
-                  print("CHECK secrets-present: FAIL")
-                  print("RESULT: FAIL")
-                  return 1
-              print("CHECK secrets-present: PASS")
+              value = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+              check("secrets-present", bool(token and value))
+              check("private-id-format", bool(re.fullmatch(r"[1-9][0-9]{0,15}", value)))
+              target = int(value)
+              check("private-id-range", target < 2**52)
+              me = call("getMe", token)
+              check("correct-bot", me.get("is_bot") is True and str(me.get("username", "")).casefold() == EXPECTED_BOT)
+              updates = call("getUpdates", token)
+              check("updates-readable", isinstance(updates, list))
+              matches = set()
+              for update in updates:
+                  msg = update.get("message") or {}
+                  text = msg.get("text")
+                  if not isinstance(text, str) or not hmac.compare_digest(hashlib.sha256(text.encode("utf-8")).hexdigest(), DIGEST):
+                      continue
+                  chat = msg.get("chat") or {}
+                  sender = msg.get("from") or {}
+                  chat_id = chat.get("id")
+                  if (chat.get("type") == "private" and type(chat_id) is int and chat_id > 0
+                          and sender.get("is_bot") is False and sender.get("id") == chat_id):
+                      matches.add(chat_id)
+              check("unique-private-challenge", len(matches) == 1)
+              check("saved-id-matches", matches == {target})
+              chat = call("getChat", token, {"chat_id": target})
+              check("chat-reachable-and-private", chat.get("type") == "private" and chat.get("id") == target)
 
-              # 1: token accepted by Telegram
-              try:
-                  me = call("getMe", token)
-                  ok1 = bool(me.get("ok")) and isinstance(me.get("result"), dict) and "id" in me["result"]
-              except Exception:
-                  ok1 = False
-              print("CHECK token-valid:", "PASS" if ok1 else "FAIL")
-              if not ok1:
-                  print("RESULT: FAIL")
-                  return 1
-              bot_id = me["result"]["id"]
-
-              # 2: configured chat reachable by this bot
-              ch = None
-              try:
-                  ch = call("getChat", token, {"chat_id": chat})
-                  ok2 = bool(ch.get("ok")) and isinstance(ch.get("result"), dict)
-              except Exception:
-                  ok2 = False
-              print("CHECK chat-reachable:", "PASS" if ok2 else "FAIL")
-
-              # 3: chat is a channel
-              ok3 = ok2 and ch["result"].get("type") == "channel"
-              print("CHECK chat-is-channel:", "PASS" if ok3 else "FAIL")
-
-              # 4: bot is an administrator explicitly allowed to post
-              try:
-                  gm = call("getChatMember", token, {"chat_id": chat, "user_id": bot_id})
-                  res = gm.get("result") if gm.get("ok") else None
-                  res = res if isinstance(res, dict) else {}
-                  ok4 = res.get("status") == "administrator" and res.get("can_post_messages") is True
-              except Exception:
-                  ok4 = False
-              print("CHECK can-post:", "PASS" if ok4 else "FAIL")
-
-              if ok1 and ok2 and ok3 and ok4:
-                  print("RESULT: PASS")
-                  return 0
+          try:
+              main()
+          except Exception:
               print("RESULT: FAIL")
-              return 1
-
-
-          if __name__ == "__main__":
-              try:
-                  sys.exit(main())
-              except Exception:
-                  print("RESULT: ERROR")
-                  sys.exit(2)
+              sys.exit(1)
+          print("RESULT: PASS")
           PYEOF

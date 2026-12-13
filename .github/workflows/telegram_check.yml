@@ -2,6 +2,12 @@ name: Telegram connection check
 
 on:
   workflow_dispatch:
+    inputs:
+      send_preview:
+        description: Send one connection test to the verified private chat
+        type: boolean
+        required: false
+        default: false
 
 permissions: {}
 
@@ -14,6 +20,7 @@ jobs:
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          SEND_PREVIEW: ${{ inputs.send_preview }}
         run: |
           python3 - <<'PYEOF'
           import hashlib
@@ -73,6 +80,13 @@ jobs:
               check("saved-id-matches", matches == {target})
               chat = call("getChat", token, {"chat_id": target})
               check("chat-reachable-and-private", chat.get("type") == "private" and chat.get("id") == target)
+              if os.environ.get("SEND_PREVIEW") == "true":
+                  text = "تجربة اتصال من Alligator-Bot. هاي رسالة فحص فقط، مش إشارة تداول."
+                  delivery = call("sendMessage", token, {"chat_id": target, "text": text})
+                  delivered_chat = delivery.get("chat") or {}
+                  check("private-preview-accepted", delivered_chat.get("type") == "private"
+                        and delivered_chat.get("id") == target and type(delivery.get("message_id")) is int
+                        and delivery.get("text") == text)
 
           try:
               main()

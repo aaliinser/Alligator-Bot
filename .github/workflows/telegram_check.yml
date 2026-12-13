@@ -3,6 +3,11 @@ name: Telegram connection check
 on:
   workflow_dispatch:
     inputs:
+      send_public_test:
+        description: One approved test post to the verified public channel
+        type: boolean
+        required: false
+        default: false
       send_preview:
         description: Send one connection test to the verified private chat
         type: boolean
@@ -21,6 +26,7 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           SEND_PREVIEW: ${{ inputs.send_preview }}
+          SEND_PUBLIC_TEST: ${{ inputs.send_public_test }}
         run: |
           python3 - <<'PYEOF'
           import hashlib
@@ -53,8 +59,31 @@ jobs:
               if not passed:
                   raise ValueError()
 
+          def channel_test(token):
+              check("bot-token-present", bool(token))
+              me = call("getMe", token)
+              bot_id = me.get("id")
+              check("correct-bot", type(bot_id) is int and bot_id > 0 and me.get("is_bot") is True
+                    and str(me.get("username", "")).casefold() == EXPECTED_BOT)
+              chat = call("getChat", token, {"chat_id": "@gazaTetris"})
+              channel_id = chat.get("id")
+              check("correct-public-channel", type(channel_id) is int and channel_id < -1000000000000
+                    and chat.get("type") == "channel" and str(chat.get("username", "")).casefold() == "gazatetris")
+              member = call("getChatMember", token, {"chat_id": channel_id, "user_id": bot_id})
+              check("bot-is-channel-admin", member.get("status") == "administrator"
+                    and (member.get("user") or {}).get("id") == bot_id)
+              check("bot-can-post", member.get("can_post_messages") is True)
+              text = "رسالة تجريبية من البوت"
+              delivery = call("sendMessage", token, {"chat_id": channel_id, "text": text})
+              destination = delivery.get("chat") or {}
+              check("channel-test-accepted", destination.get("id") == channel_id and destination.get("type") == "channel"
+                    and type(delivery.get("message_id")) is int and delivery.get("text") == text)
+
           def main():
               token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+              if os.environ.get("SEND_PUBLIC_TEST") == "true":
+                  check("exclusive-public-test", os.environ.get("SEND_PREVIEW") != "true")
+                  return channel_test(token)
               value = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
               check("secrets-present", bool(token and value))
               check("private-id-format", bool(re.fullmatch(r"[1-9][0-9]{0,15}", value)))

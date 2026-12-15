@@ -54,6 +54,6 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add gold_m15_top_strategies.csv || true
           if ! git diff --cached --quiet; then
-            git commit -m "Save Gold M15 high-frequency search results [skip ci]"
+            git commit -m "Save Gold M15 strict high-frequency results [skip ci]"
             git push
           fi

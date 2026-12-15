@@ -9,6 +9,7 @@ START_IDX = int(os.environ.get("START_IDX", "0"))
 BATCH_SIZE = int(os.environ.get("BATCH_SIZE", "50000"))
 MIN_SIGNALS_PER_DAY = float(os.environ.get("MIN_SIGNALS_PER_DAY", "4.5"))
 COST_PER_TRADE = float(os.environ.get("COST_PER_TRADE", "0.50"))
+STRESS_COST_PER_TRADE = float(os.environ.get("STRESS_COST_PER_TRADE", "1.25"))
 OUT_CSV = "gold_m15_top_strategies.csv"
 BARS_PER_DAY = 95.0
 
@@ -142,9 +143,6 @@ def simulate_signals(
 
     arr = np.asarray(pnls, dtype=float)
     total_pnl = float(arr.sum())
-    if total_pnl <= 0:
-        return None
-
     equity = np.cumsum(arr)
     peaks = np.maximum.accumulate(equity)
     max_dd = float((peaks - equity).max()) if len(equity) > 0 else 0.0
@@ -290,15 +288,25 @@ def main() -> None:
         full_res = simulate_signals(
             long_sig, short_sig, close, high, low, atr, sl_m, tp_m, COST_PER_TRADE, min_total_trades, int(max_h)
         )
-        if full_res is None:
+        if full_res is None or full_res["net_pnl"] <= 0:
             continue
 
         oos_res = simulate_signals(
             long_sig[split_idx:], short_sig[split_idx:], close[split_idx:], high[split_idx:], low[split_idx:],
             atr[split_idx:], sl_m, tp_m, COST_PER_TRADE, min_oos_trades, int(max_h)
         )
-        if oos_res is None or oos_res["profit_factor"] < 1.15:
+        if oos_res is None or oos_res["profit_factor"] < 1.15 or oos_res["net_pnl"] <= 0:
             continue
+
+        stress_full = simulate_signals(
+            long_sig, short_sig, close, high, low, atr, sl_m, tp_m, STRESS_COST_PER_TRADE, min_total_trades, int(max_h)
+        )
+        stress_oos = simulate_signals(
+            long_sig[split_idx:], short_sig[split_idx:], close[split_idx:], high[split_idx:], low[split_idx:],
+            atr[split_idx:], sl_m, tp_m, STRESS_COST_PER_TRADE, min_oos_trades, int(max_h)
+        )
+        stress_full_pnl = stress_full["net_pnl"] if stress_full else -999999.0
+        stress_oos_pnl = stress_oos["net_pnl"] if stress_oos else -999999.0
 
         sig_per_day = full_res["trades"] / trading_days
         dd_safe = max(full_res["max_dd"], 1.0)
@@ -317,24 +325,24 @@ def main() -> None:
             "signals_per_day": round(sig_per_day, 1),
             "full_trades": full_res["trades"],
             "win_rate_pct": round(full_res["win_rate"], 1),
-            "profit_factor": round(full_res["profit_factor"], 2),
             "full_pnl": round(full_res["net_pnl"], 2),
             "full_dd": round(full_res["max_dd"], 2),
             "ret_dd": round(ret_dd_ratio, 2),
-            "oos_trades": oos_res["trades"],
             "oos_pf": round(oos_res["profit_factor"], 2),
             "oos_pnl": round(oos_res["net_pnl"], 2),
+            "stress_full_pnl": round(stress_full_pnl, 2),
+            "stress_oos_pnl": round(stress_oos_pnl, 2),
         })
 
     if not results:
-        print("No high-frequency strategy passed the strict OOS profit factor (>= 1.15) filter.")
+        print("No high-frequency strategy passed the validation filter.")
         return
 
     out_df = pd.DataFrame(results).sort_values(
-        by=["ret_dd", "oos_pf", "oos_pnl"], ascending=False
+        by=["stress_oos_pnl", "ret_dd", "oos_pnl"], ascending=False
     )
     out_df.head(50).to_csv(OUT_CSV, index=False)
-    print(f"\nFound {len(out_df)} strict high-frequency strategies. Top 15:")
+    print(f"\nFound {len(out_df)} validated high-frequency strategies. Top 15:")
     print(out_df.head(15).to_string(index=False))
 
 

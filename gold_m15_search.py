@@ -6,9 +6,8 @@ import yfinance as yf
 
 GOLD_CANDIDATES = ["XAUUSD=X", "GC=F"]
 START_IDX = int(os.environ.get("START_IDX", "0"))
-BATCH_SIZE = int(os.environ.get("BATCH_SIZE", "50000"))
+BATCH_SIZE = int(os.environ.get("BATCH_SIZE", "25000"))
 MIN_TRADES = int(os.environ.get("MIN_TRADES", "15"))
-# تكلفة تقديرية بالعملة السعرية للذهب لكل صفقة (يمكن تعديلها حسب السبريد والعمولة)
 COST_PER_TRADE = float(os.environ.get("COST_PER_TRADE", "0.50"))
 OUT_CSV = "gold_m15_top_strategies.csv"
 
@@ -59,6 +58,14 @@ def compute_bb(close: np.ndarray, period: int, mult: float) -> tuple[np.ndarray,
     return np.asarray(mid - mult * std, dtype=float), np.asarray(mid + mult * std, dtype=float)
 
 
+def compute_donchian(high: np.ndarray, low: np.ndarray, period: int) -> tuple[np.ndarray, np.ndarray]:
+    h = pd.Series(high, dtype=float).shift(1)
+    l = pd.Series(low, dtype=float).shift(1)
+    upper = h.rolling(period).max()
+    lower = l.rolling(period).min()
+    return np.asarray(lower, dtype=float), np.asarray(upper, dtype=float)
+
+
 def simulate_signals(
     long_sig: np.ndarray,
     short_sig: np.ndarray,
@@ -69,7 +76,7 @@ def simulate_signals(
     sl_mult: float,
     tp_mult: float,
     max_hold: int = 24,
-) -> tuple[int, float, float]:
+) -> tuple[int, float, float, float, float]:
     n = len(close)
     pnls = []
     i = 1
@@ -127,16 +134,21 @@ def simulate_signals(
 
     trades = len(pnls)
     if trades < MIN_TRADES:
-        return trades, 0.0, 0.0
+        return trades, 0.0, 0.0, 0.0, 0.0
 
     arr = np.asarray(pnls, dtype=float)
     total_pnl = float(arr.sum())
     expectancy = float(arr.mean())
-    return trades, total_pnl, expectancy
+    wins = arr[arr > 0]
+    losses = arr[arr < 0]
+    win_rate = float((len(wins) / trades) * 100.0)
+    avg_win = float(wins.mean()) if len(wins) > 0 else 0.0
+    avg_loss = float(abs(losses.mean())) if len(losses) > 0 else 0.0
+    payoff = float(avg_win / avg_loss) if avg_loss > 0 else 0.0
+    return trades, total_pnl, expectancy, win_rate, payoff
 
 
-def build_grid() -> list[tuple]:
-    # يولّد 50,000 تركيبة منظمة عبر عائلات متعددة للذهب M15
+def build_grid(target_size: int = 50000) -> list[tuple]:
     grid = []
 
     # 1) Mean Reversion (BB + RSI)
@@ -144,27 +156,35 @@ def build_grid() -> list[tuple]:
         [14, 20, 26], [1.5, 2.0, 2.5], [7, 14, 21], [20, 25, 30, 35], [0.8, 1.2, 1.6, 2.0], [1.2, 1.8, 2.4, 3.0]
     ):
         grid.append(("MR_BB_RSI", bb_p, bb_m, rsi_p, th, sl_m, tp_m))
-        if len(grid) >= 50000:
-            return grid[:50000]
+        if len(grid) >= target_size:
+            return grid[:target_size]
 
     # 2) Trend Pullback (EMA Filter + RSI)
     for ema_p, rsi_p, th, sl_m, tp_m in itertools.product(
-        [50, 100, 200], [7, 14, 21], [25, 30, 35, 40, 45], [0.8, 1.0, 1.2, 1.5, 2.0], [1.2, 1.5, 2.0, 2.5, 3.0]
+        [34, 50, 89, 100, 144, 200], [7, 14, 21], [20, 25, 30, 35, 40, 45], [0.8, 1.2, 1.6, 2.0], [1.2, 1.8, 2.4, 3.0]
     ):
         grid.append(("TREND_EMA_RSI", ema_p, 0.0, rsi_p, th, sl_m, tp_m))
-        if len(grid) >= 50000:
-            return grid[:50000]
+        if len(grid) >= target_size:
+            return grid[:target_size]
 
     # 3) EMA Cross + ATR
     for fast_p, slow_p, atr_p, sl_m, tp_m in itertools.product(
-        range(5, 35, 2), range(30, 150, 6), [7, 14, 21], [0.8, 1.2, 1.6, 2.0], [1.2, 1.8, 2.4, 3.0]
+        range(5, 45, 2), range(30, 180, 4), [7, 14, 21], [0.8, 1.2, 1.6, 2.0, 2.4], [1.2, 1.8, 2.4, 3.0, 3.6]
     ):
         if fast_p < slow_p:
             grid.append(("EMA_CROSS", fast_p, slow_p, atr_p, 0, sl_m, tp_m))
-            if len(grid) >= 50000:
-                return grid[:50000]
+            if len(grid) >= target_size:
+                return grid[:target_size]
 
-    return grid[:50000]
+    # 4) Donchian Breakout + EMA Trend Filter
+    for dc_p, ema_p, atr_p, sl_m, tp_m in itertools.product(
+        [10, 15, 20, 30, 40, 55], [0, 50, 100, 200], [7, 14, 21], [0.8, 1.2, 1.6, 2.0], [1.5, 2.0, 2.5, 3.0, 3.5]
+    ):
+        grid.append(("DC_BREAKOUT", dc_p, ema_p, atr_p, 0, sl_m, tp_m))
+        if len(grid) >= target_size:
+            return grid[:target_size]
+
+    return grid[:target_size]
 
 
 def main() -> None:
@@ -179,9 +199,13 @@ def main() -> None:
         (p, m): compute_bb(close, p, m)
         for p, m in itertools.product([14, 20, 26], [1.5, 2.0, 2.5])
     }
-    ema_cache = {p: compute_ema(close, p) for p in set(list(range(5, 35, 2)) + list(range(30, 150, 6)) + [50, 100, 200])}
+    ema_periods = set(
+        list(range(5, 45, 2)) + list(range(30, 180, 4)) + [34, 50, 89, 100, 144, 200]
+    )
+    ema_cache = {p: compute_ema(close, p) for p in ema_periods}
+    dc_cache = {p: compute_donchian(high, low, p) for p in [10, 15, 20, 30, 40, 55]}
 
-    full_grid = build_grid()
+    full_grid = build_grid(50000)
     end_idx = min(len(full_grid), START_IDX + BATCH_SIZE)
     sub_grid = full_grid[START_IDX:end_idx]
 
@@ -190,30 +214,40 @@ def main() -> None:
     results = []
     for idx, item in enumerate(sub_grid, start=START_IDX):
         fam, p1, p2, p3, th, sl_m, tp_m = item
-        atr = atr_cache.get(14) if fam != "EMA_CROSS" else atr_cache[p3]
+        atr = atr_cache.get(14) if fam in {"MR_BB_RSI", "TREND_EMA_RSI"} else atr_cache[int(p3)]
 
         if fam == "MR_BB_RSI":
-            bb_l, bb_u = bb_cache[(p1, p2)]
-            rsi = rsi_cache[p3]
+            bb_l, bb_u = bb_cache[(int(p1), float(p2))]
+            rsi = rsi_cache[int(p3)]
             long_sig = (close <= bb_l) & (rsi <= th)
             short_sig = (close >= bb_u) & (rsi >= (100 - th))
         elif fam == "TREND_EMA_RSI":
-            ema = ema_cache[p1]
-            rsi = rsi_cache[p3]
+            ema = ema_cache[int(p1)]
+            rsi = rsi_cache[int(p3)]
             long_sig = (close > ema) & (rsi <= th)
             short_sig = (close < ema) & (rsi >= (100 - th))
         elif fam == "EMA_CROSS":
-            fast_e = ema_cache[p1]
-            slow_e = ema_cache[p2]
+            fast_e = ema_cache[int(p1)]
+            slow_e = ema_cache[int(p2)]
             prev_diff = np.roll(fast_e - slow_e, 1)
             prev_diff[0] = 0.0
             curr_diff = fast_e - slow_e
             long_sig = (prev_diff <= 0) & (curr_diff > 0)
             short_sig = (prev_diff >= 0) & (curr_diff < 0)
+        elif fam == "DC_BREAKOUT":
+            dc_l, dc_u = dc_cache[int(p1)]
+            long_sig = close > dc_u
+            short_sig = close < dc_l
+            if int(p2) > 0:
+                ema_flt = ema_cache[int(p2)]
+                long_sig = long_sig & (close > ema_flt)
+                short_sig = short_sig & (close < ema_flt)
         else:
             continue
 
-        trades, total_pnl, expectancy = simulate_signals(long_sig, short_sig, close, high, low, atr, sl_m, tp_m)
+        trades, total_pnl, expectancy, win_rate, payoff = simulate_signals(
+            long_sig, short_sig, close, high, low, atr, sl_m, tp_m
+        )
         if trades >= MIN_TRADES:
             results.append({
                 "rank_idx": idx,
@@ -225,6 +259,8 @@ def main() -> None:
                 "sl_atr": sl_m,
                 "tp_atr": tp_m,
                 "trades": trades,
+                "win_rate_pct": round(win_rate, 1),
+                "payoff": round(payoff, 2),
                 "net_pnl": round(total_pnl, 2),
                 "expectancy_per_trade": round(expectancy, 4),
             })

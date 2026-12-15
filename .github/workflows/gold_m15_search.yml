@@ -6,7 +6,7 @@ on:
       start_idx:
         description: "Start index in the 50,000 grid"
         required: false
-        default: "0"
+        default: "25000"
       batch_size:
         description: "Number of strategies to test in this run"
         required: false
@@ -42,7 +42,7 @@ jobs:
 
       - name: Run Gold M15 strategy search
         env:
-          START_IDX: ${{ github.event.inputs.start_idx || '0' }}
+          START_IDX: ${{ github.event.inputs.start_idx || '25000' }}
           BATCH_SIZE: ${{ github.event.inputs.batch_size || '25000' }}
           MIN_TRADES: ${{ github.event.inputs.min_trades || '15' }}
           COST_PER_TRADE: ${{ github.event.inputs.cost_per_trade || '0.50' }}

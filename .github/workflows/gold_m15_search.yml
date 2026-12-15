@@ -45,7 +45,7 @@ jobs:
           START_IDX: ${{ github.event.inputs.start_idx || '0' }}
           BATCH_SIZE: ${{ github.event.inputs.batch_size || '25000' }}
           MIN_TRADES: ${{ github.event.inputs.min_trades || '15' }}
-          COST_PER_trade: ${{ github.event.inputs.cost_per_trade || '0.50' }}
+          COST_PER_TRADE: ${{ github.event.inputs.cost_per_trade || '0.50' }}
         run: python gold_m15_search.py
 
       - name: Commit top results CSV

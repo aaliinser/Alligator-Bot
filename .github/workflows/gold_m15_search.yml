@@ -11,18 +11,14 @@ on:
         description: "Number of strategies to test in this run"
         required: false
         default: "50000"
-      min_trades:
-        description: "Minimum trades required"
+      min_signals_per_day:
+        description: "Minimum expected signals per trading day"
         required: false
-        default: "15"
+        default: "4.5"
       cost_per_trade:
         description: "Estimated spread/slippage cost per trade on Gold"
         required: false
         default: "0.50"
-      validation_mode:
-        description: "Run 70/30 out-of-sample & cost-stress validation on top candidates (true/false)"
-        required: false
-        default: "true"
 
 permissions:
   contents: write
@@ -48,9 +44,8 @@ jobs:
         env:
           START_IDX: ${{ github.event.inputs.start_idx || '0' }}
           BATCH_SIZE: ${{ github.event.inputs.batch_size || '50000' }}
-          MIN_TRADES: ${{ github.event.inputs.min_trades || '15' }}
+          MIN_SIGNALS_PER_DAY: ${{ github.event.inputs.min_signals_per_day || '4.5' }}
           COST_PER_TRADE: ${{ github.event.inputs.cost_per_trade || '0.50' }}
-          VALIDATION_MODE: ${{ github.event.inputs.validation_mode || 'true' }}
         run: python gold_m15_search.py
 
       - name: Commit top results CSV
@@ -59,6 +54,6 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add gold_m15_top_strategies.csv || true
           if ! git diff --cached --quiet; then
-            git commit -m "Save Gold M15 strategy search results [skip ci]"
+            git commit -m "Save Gold M15 high-frequency search results [skip ci]"
             git push
           fi

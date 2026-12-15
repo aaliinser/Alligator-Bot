@@ -169,7 +169,6 @@ def simulate_signals(
 def build_high_freq_grid(target_size: int = 50000) -> list[tuple]:
     grid = []
 
-    # 1) Fast EMA Cross (Scalping / Intraday Momentum)
     for fast_p, slow_p, atr_p, sl_m, tp_m, max_h in itertools.product(
         [3, 4, 5, 6, 7, 8, 9, 10, 12, 14],
         [12, 15, 18, 21, 24, 28, 32, 36, 40, 45, 50, 55],
@@ -183,7 +182,6 @@ def build_high_freq_grid(target_size: int = 50000) -> list[tuple]:
             if len(grid) >= target_size:
                 return grid[:target_size]
 
-    # 2) Fast Mean Reversion (BB + Short RSI)
     for bb_p, bb_m, rsi_p, th, sl_m, tp_m, max_h in itertools.product(
         [8, 10, 12, 14, 16, 20],
         [1.2, 1.4, 1.6, 1.8, 2.0],
@@ -197,7 +195,6 @@ def build_high_freq_grid(target_size: int = 50000) -> list[tuple]:
         if len(grid) >= target_size:
             return grid[:target_size]
 
-    # 3) Fast Trend Pullback (Short EMA + RSI)
     for ema_p, rsi_p, th, sl_m, tp_m, max_h in itertools.product(
         [15, 21, 30, 40, 50],
         [5, 7, 9, 14],
@@ -210,7 +207,6 @@ def build_high_freq_grid(target_size: int = 50000) -> list[tuple]:
         if len(grid) >= target_size:
             return grid[:target_size]
 
-    # 4) Short Donchian Breakout
     for dc_p, ema_p, atr_p, sl_m, tp_m, max_h in itertools.product(
         [4, 6, 8, 10, 12, 15],
         [0, 21, 34, 50],
@@ -301,10 +297,13 @@ def main() -> None:
             long_sig[split_idx:], short_sig[split_idx:], close[split_idx:], high[split_idx:], low[split_idx:],
             atr[split_idx:], sl_m, tp_m, COST_PER_TRADE, min_oos_trades, int(max_h)
         )
-        if oos_res is None:
+        if oos_res is None or oos_res["profit_factor"] < 1.15:
             continue
 
         sig_per_day = full_res["trades"] / trading_days
+        dd_safe = max(full_res["max_dd"], 1.0)
+        ret_dd_ratio = full_res["net_pnl"] / dd_safe
+
         results.append({
             "rank_idx": idx,
             "family": fam,
@@ -321,20 +320,21 @@ def main() -> None:
             "profit_factor": round(full_res["profit_factor"], 2),
             "full_pnl": round(full_res["net_pnl"], 2),
             "full_dd": round(full_res["max_dd"], 2),
+            "ret_dd": round(ret_dd_ratio, 2),
             "oos_trades": oos_res["trades"],
-            "oos_win_pct": round(oos_res["win_rate"], 1),
+            "oos_pf": round(oos_res["profit_factor"], 2),
             "oos_pnl": round(oos_res["net_pnl"], 2),
         })
 
     if not results:
-        print("No high-frequency strategy passed both Full and Out-of-Sample profitability checks.")
+        print("No high-frequency strategy passed the strict OOS profit factor (>= 1.15) filter.")
         return
 
     out_df = pd.DataFrame(results).sort_values(
-        by=["oos_pnl", "profit_factor", "signals_per_day"], ascending=False
+        by=["ret_dd", "oos_pf", "oos_pnl"], ascending=False
     )
     out_df.head(50).to_csv(OUT_CSV, index=False)
-    print(f"\nFound {len(out_df)} validated high-frequency strategies. Top 15:")
+    print(f"\nFound {len(out_df)} strict high-frequency strategies. Top 15:")
     print(out_df.head(15).to_string(index=False))
 
 

@@ -6,11 +6,11 @@ on:
       start_idx:
         description: "Start index in the 50,000 grid"
         required: false
-        default: "25000"
+        default: "0"
       batch_size:
         description: "Number of strategies to test in this run"
         required: false
-        default: "25000"
+        default: "50000"
       min_trades:
         description: "Minimum trades required"
         required: false
@@ -19,6 +19,10 @@ on:
         description: "Estimated spread/slippage cost per trade on Gold"
         required: false
         default: "0.50"
+      validation_mode:
+        description: "Run 70/30 out-of-sample & cost-stress validation on top candidates (true/false)"
+        required: false
+        default: "true"
 
 permissions:
   contents: write
@@ -42,10 +46,11 @@ jobs:
 
       - name: Run Gold M15 strategy search
         env:
-          START_IDX: ${{ github.event.inputs.start_idx || '25000' }}
-          BATCH_SIZE: ${{ github.event.inputs.batch_size || '25000' }}
+          START_IDX: ${{ github.event.inputs.start_idx || '0' }}
+          BATCH_SIZE: ${{ github.event.inputs.batch_size || '50000' }}
           MIN_TRADES: ${{ github.event.inputs.min_trades || '15' }}
           COST_PER_TRADE: ${{ github.event.inputs.cost_per_trade || '0.50' }}
+          VALIDATION_MODE: ${{ github.event.inputs.validation_mode || 'true' }}
         run: python gold_m15_search.py
 
       - name: Commit top results CSV

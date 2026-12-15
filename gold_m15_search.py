@@ -4,8 +4,8 @@ import numpy as np
 import pandas as pd
 import yfinance as yf
 
-GOLD_CANDIDATES = ["XAUUSD=X", "GC=F"]
-START_IDX = int(os.environ.get("START_IDX", "0"))
+GOLD_CANDIDATES = ["GC=F", "XAUUSD=X"]
+START_IDX = int(os.environ.get("START_IDX", "25000"))
 BATCH_SIZE = int(os.environ.get("BATCH_SIZE", "25000"))
 MIN_TRADES = int(os.environ.get("MIN_TRADES", "15"))
 COST_PER_TRADE = float(os.environ.get("COST_PER_TRADE", "0.50"))
@@ -76,7 +76,7 @@ def simulate_signals(
     sl_mult: float,
     tp_mult: float,
     max_hold: int = 24,
-) -> tuple[int, float, float, float, float]:
+) -> tuple[int, float, float, float, float, float]:
     n = len(close)
     pnls = []
     i = 1
@@ -134,7 +134,7 @@ def simulate_signals(
 
     trades = len(pnls)
     if trades < MIN_TRADES:
-        return trades, 0.0, 0.0, 0.0, 0.0
+        return trades, 0.0, 0.0, 0.0, 0.0, 0.0
 
     arr = np.asarray(pnls, dtype=float)
     total_pnl = float(arr.sum())
@@ -142,16 +142,18 @@ def simulate_signals(
     wins = arr[arr > 0]
     losses = arr[arr < 0]
     win_rate = float((len(wins) / trades) * 100.0)
+    gross_win = float(wins.sum()) if len(wins) > 0 else 0.0
+    gross_loss = float(abs(losses.sum())) if len(losses) > 0 else 0.0
+    profit_factor = float(gross_win / gross_loss) if gross_loss > 0 else 99.0
     avg_win = float(wins.mean()) if len(wins) > 0 else 0.0
     avg_loss = float(abs(losses.mean())) if len(losses) > 0 else 0.0
     payoff = float(avg_win / avg_loss) if avg_loss > 0 else 0.0
-    return trades, total_pnl, expectancy, win_rate, payoff
+    return trades, total_pnl, expectancy, win_rate, payoff, profit_factor
 
 
 def build_grid(target_size: int = 50000) -> list[tuple]:
     grid = []
 
-    # 1) Mean Reversion (BB + RSI)
     for bb_p, bb_m, rsi_p, th, sl_m, tp_m in itertools.product(
         [14, 20, 26], [1.5, 2.0, 2.5], [7, 14, 21], [20, 25, 30, 35], [0.8, 1.2, 1.6, 2.0], [1.2, 1.8, 2.4, 3.0]
     ):
@@ -159,7 +161,6 @@ def build_grid(target_size: int = 50000) -> list[tuple]:
         if len(grid) >= target_size:
             return grid[:target_size]
 
-    # 2) Trend Pullback (EMA Filter + RSI)
     for ema_p, rsi_p, th, sl_m, tp_m in itertools.product(
         [34, 50, 89, 100, 144, 200], [7, 14, 21], [20, 25, 30, 35, 40, 45], [0.8, 1.2, 1.6, 2.0], [1.2, 1.8, 2.4, 3.0]
     ):
@@ -167,7 +168,6 @@ def build_grid(target_size: int = 50000) -> list[tuple]:
         if len(grid) >= target_size:
             return grid[:target_size]
 
-    # 3) EMA Cross + ATR
     for fast_p, slow_p, atr_p, sl_m, tp_m in itertools.product(
         range(5, 45, 2), range(30, 180, 4), [7, 14, 21], [0.8, 1.2, 1.6, 2.0, 2.4], [1.2, 1.8, 2.4, 3.0, 3.6]
     ):
@@ -176,7 +176,6 @@ def build_grid(target_size: int = 50000) -> list[tuple]:
             if len(grid) >= target_size:
                 return grid[:target_size]
 
-    # 4) Donchian Breakout + EMA Trend Filter
     for dc_p, ema_p, atr_p, sl_m, tp_m in itertools.product(
         [10, 15, 20, 30, 40, 55], [0, 50, 100, 200], [7, 14, 21], [0.8, 1.2, 1.6, 2.0], [1.5, 2.0, 2.5, 3.0, 3.5]
     ):
@@ -245,7 +244,7 @@ def main() -> None:
         else:
             continue
 
-        trades, total_pnl, expectancy, win_rate, payoff = simulate_signals(
+        trades, total_pnl, expectancy, win_rate, payoff, profit_factor = simulate_signals(
             long_sig, short_sig, close, high, low, atr, sl_m, tp_m
         )
         if trades >= MIN_TRADES:
@@ -261,6 +260,7 @@ def main() -> None:
                 "trades": trades,
                 "win_rate_pct": round(win_rate, 1),
                 "payoff": round(payoff, 2),
+                "profit_factor": round(profit_factor, 2),
                 "net_pnl": round(total_pnl, 2),
                 "expectancy_per_trade": round(expectancy, 4),
             })

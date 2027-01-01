@@ -19,7 +19,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: "3.11"
 
       - name: Install dependencies
         run: |
@@ -31,6 +31,8 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           ENABLE_D1: "false"
           EXCLUDE_EURAUD: "false"
+          # يعرف البوت إن التشغيل يدوي (workflow_dispatch) فيبعت رسالة تأكيد على القناة
+          MANUAL_RUN: ${{ github.event_name == 'workflow_dispatch' }}
         run: |
           python3 - <<'PYEOF'
           import json
@@ -67,37 +69,42 @@ jobs:
               bot_id = bot.get("id")
               check(type(bot_id) is int and bot_id > 0 and bot.get("is_bot") is True
                     and str(bot.get("username", "")).casefold() == "gazatetrisbot")
+
               channel = call("getChat", {"chat_id": "@gazaTetris"})
               channel_id = channel.get("id")
               check(type(channel_id) is int and channel_id < -1000000000000
                     and channel.get("type") == "channel"
                     and str(channel.get("username", "")).casefold() == "gazatetris")
+
               member = call("getChatMember", {"chat_id": channel_id, "user_id": bot_id})
               check(member.get("status") == "administrator" and member.get("can_post_messages") is True
                     and (member.get("user") or {}).get("id") == bot_id)
               print("Telegram public channel preflight: PASS", flush=True)
+
               env = os.environ.copy()
               env["TELEGRAM_CHAT_ID"] = str(channel_id)
               completed = subprocess.run([sys.executable, "telegram_meanrev_bot.py"], env=env, capture_output=True)
               if completed.returncode != 0:
-                  print("Signal bot: FAIL")
-                  return 1
-              print("Signal bot: PASS")
-              return 0
+                  print("Signal bot: FAIL", flush=True)
+                  sys.stdout.write(completed.stdout.decode("utf-8", "replace"))
+                  sys.stderr.write(completed.stderr.decode("utf-8", "replace"))
+                  raise SystemExit(completed.returncode)
+              sys.stdout.write(completed.stdout.decode("utf-8", "replace"))
+              sys.stderr.write(completed.stderr.decode("utf-8", "replace"))
+              print("Signal bot: PASS", flush=True)
 
-          try:
-              sys.exit(main())
-          except Exception:
-              print("Telegram public channel preflight or launch: FAIL")
-              sys.exit(1)
+          main()
           PYEOF
 
-      - name: Commit updated state file
+      - name: Commit updated state if any
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git config --local user.email "action@github.com"
+          git config --local user.name "GitHub Action"
           git add state_fx_meanrev.json
-          if ! git diff --cached --quiet; then
-            git commit -m "Update signal state [skip ci]"
+          if git diff --staged --quiet; then
+            echo "No state changes to commit."
+          else
+            git pull --rebase origin main || true
+            git commit -m "Update bot state"
             git push
           fi

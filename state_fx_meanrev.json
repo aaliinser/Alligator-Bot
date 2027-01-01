@@ -14,5 +14,6 @@
   "M15:GOLD": "2026-12-31 21:45 UTC",
   "weekend_ban_notified": "2027-01-01",
   "night_ban_notified": null,
-  "session_open_notified": null
+  "session_open_notified": null,
+  "last_manual_notice": "2027-01-02"
 }

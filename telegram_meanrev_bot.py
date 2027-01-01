@@ -471,8 +471,21 @@ def handle_session(state: dict[str, Any], now_local: datetime) -> bool:
     return False
 
 
+def _manual_run_requested() -> bool:
+    """A manual notice only when the workflow says so AND GitHub agrees the event was a dispatch."""
+    flag = os.getenv("MANUAL_RUN", "").strip().lower() in ("1", "true", "yes", "on")
+    event = os.getenv("GITHUB_EVENT_NAME", "").strip().lower()
+    if event and event != "workflow_dispatch":
+        return False
+    return flag
+
+
 def notify_manual_start(state: dict[str, Any], now_local: datetime) -> None:
-    """Only a manual run (workflow_dispatch) posts this; hourly cron runs never do."""
+    """Manual runs only, and at most once a day: repeated dispatches must not spam the channel."""
+    today = now_local.date().isoformat()
+    if state.get("last_manual_notice") == today:
+        print("[OK] manual notice already sent today; staying quiet.")
+        return
     stamp = now_local.strftime("%Y-%m-%d %H:%M")
     mode, note = session_status(now_local)
     msg = (f"✅ تم تشغيل البوت يدوياً — ذهب M15\n"
@@ -480,7 +493,9 @@ def notify_manual_start(state: dict[str, Any], now_local: datetime) -> None:
            f"الاستراتيجية: سحب سيولة + فجوة سعرية + ديسكاونت (هدف 2R)\n"
            f"الحالة الآن: {'السوق مفتوح — يراقب الإشارات' if mode == 'open' else note}\n"
            f"🗓 {stamp} ({LOCAL_TZ.key})")
-    send_telegram(msg)
+    if send_telegram(msg) is not None or not (TELEGRAM_TOKEN and TELEGRAM_CHAT_ID):
+        state["last_manual_notice"] = today
+        save_state(state)
 
 
 def _closed_between(trades: list[dict[str, Any]], start: datetime, end: datetime) -> list[dict[str, Any]]:
@@ -560,7 +575,9 @@ def main() -> int:
     state = load_state()
     now_local = datetime.now(LOCAL_TZ)
 
-    manual = os.getenv("MANUAL_RUN", "").strip().lower() in ("1", "true", "yes", "on")
+    manual = _manual_run_requested()
+    print(f"[INFO] trigger: event={os.getenv('GITHUB_EVENT_NAME', 'local') or 'local'} "
+          f"MANUAL_RUN={os.getenv('MANUAL_RUN', '') or 'unset'} -> manual={manual}")
     if manual:
         notify_manual_start(state, now_local)
 

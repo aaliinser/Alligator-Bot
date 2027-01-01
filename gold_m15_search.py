@@ -1,23 +1,19 @@
-"""Gold XAU/USD M15 signals bot - daily-bias + confirmed structure break (3R).
+"""Gold XAU/USD M15 signals bot - Zein video 8, honest version (sweep + FVG + discount, 2R).
 
 !! READ THIS BEFORE DEPLOYING !!
-The strategy in this file was tested honestly on XAUUSD M15 2020-2025 (broker spread 0.27, entry at the
-signal bar's close, only completed days setting the bias, only confirmed swing points):
-    844 trades, -57,305, PF 0.87, win 32.2%, max drawdown 64.1%, 1 of 6 years positive.
-It LOSES money. An earlier version of the same rule showed +525,076 only because it used the current day's
-close to set that same day's bias - a lookahead a live bot cannot have. This bot is the honest version.
-The plumbing (signals, settlement, reports) is correct; the strategy is not profitable.
+Tested honestly on XAUUSD M15 2020-2025 (broker spread 0.27, entry at the signal bar's close, confirmed
+swing points only, closed bars only): 309 signals, -4,833, PF 0.93. It loses money. It is the least-bad rule
+in that channel, but it is not profitable. This bot exists to exercise the machinery (signals, settlement,
+reports) on real data, not to make money.
 
-Strategy (the validated one, no lookahead anywhere):
-  * bias: yesterday's daily candle closes by BODY above the previous candle's high -> longs only that day;
-    closes by body below the previous candle's low -> shorts only; anything else -> no trades.
-  * entry: on a CLOSED M15 bar, price trades through the most recent confirmed swing high (longs) or low
-    (shorts) and closes back beyond it. A swing point only counts once its confirmation bar has closed
-    (3 bars later), so nothing here can see the future.
-  * stop: beyond the most recent confirmed opposite swing, minus 0.2 ATR.
-  * target: 3x the distance from the broken level to the stop.
-Everything else (Telegram token/chat, TwelveData keys, yfinance fallback, weekend guard, message style,
-state file) is unchanged from the previous version of this bot.
+Rule as tested:
+  * a confirmed swing low is swept (price trades through it and closes back above it),
+  * an unmitigated fair value gap sits in the push away from it,
+  * price is still in the discount of the last leg (below the 50% of the leg) for longs, premium for shorts,
+  * entry at the close of that bar, stop beyond the swept swing or the gap, fixed 2R target.
+
+The workflow that calls this script runs hourly, so a setup is only posted if its bar closed within the last
+30 minutes (STALE_MINUTES); anything older is skipped instead of posted late.
 """
 from __future__ import annotations
 
@@ -42,29 +38,33 @@ SYMBOL_YF = "GC=F"
 
 # ---------------------------------------------------------------- strategy
 SWING_SPAN = 3          # a swing needs 3 bars on each side, so it is only known 3 bars later
-LOOKBACK = 20           # how far back the confirmed swings are considered
+SWEEP_WINDOW = 6        # how recently the swing must have been swept
+GAP_MAX_AGE = 40        # a fair value gap stops mattering after this many bars
 ATR_PERIOD = 14
-RR = 3.0                # target = 3x the risk measured from the broken level
+RR = 2.0                # fixed 2R target, as tested
 STOP_BUFFER_ATR = 0.2
 MIN_RISK_ATR = 0.3
 MAX_HOLD = 200          # bars before a time exit (the backtest used 200)
+REPLAY_BARS = 120       # history replayed on each scan to rebuild gaps and swing lists
 MIN_CANDLES_TD = 30
-MIN_CANDLES_CALC = 60   # swings + lookback need a deeper window than the old EMA cross
+MIN_CANDLES_CALC = 150  # the replay needs a deep enough window
 
 # ---------------------------------------------------------------- reports
-# The daily candle boundary defines the bias. The backtest used HistData's fixed EST stamps, so the default
-# here is fixed EST (Etc/GMT+5). Change DAILY_TZ if your broker's daily candle rolls at a different time.
-DAILY_TZ = os.getenv("DAILY_TZ", "Etc/GMT+5")
-
-REPORT_HOUR = 22
+REPORT_HOUR = 22            # daily
 REPORT_MINUTE = 5
+WEEKLY_REPORT_HOUR = 22     # Friday, after the week closes at 22:00
+WEEKLY_REPORT_MINUTE = 10
+MONTHLY_REPORT_HOUR = 22    # on the 1st
+MONTHLY_REPORT_MINUTE = 15
 
-# ---------------------------------------------------------------- market guard
+# ---------------------------------------------------------------- sessions
 LOCAL_TZ = ZoneInfo(os.getenv("MARKET_TZ", "Asia/Hebron"))
-MARKET_OPEN_HOUR = 8
-MARKET_OPEN_MINUTE = 0
+WORK_START_HOUR = 10        # signals only between 10:00 and 22:00 local
+WORK_END_HOUR = 22
+WEEKEND_END_HOUR = 10       # Monday 10:00 the week reopens
 
-STATE_FILE = Path("state_gold_m15_rank9142.json")
+STATE_FILE = Path("state_fx_meanrev.json")
+STALE_MINUTES = 30      # the workflow runs hourly; older setups are not posted
 
 # TwelveData keys: environment first, embedded fallback kept as in the previous version
 EMBEDDED_TD_KEY = "5d43d790ef114a7994876c0829e9fe4a"
@@ -185,19 +185,6 @@ def fetch_yfinance_m15() -> tuple[pd.DataFrame | None, str | None]:
         return None, None
 
 
-def fetch_daily_candles(m15: pd.DataFrame) -> tuple[pd.DataFrame | None, str | None]:
-    """Daily candles built from the M15 frame in DAILY_TZ, so the bias matches the backtest exactly."""
-    if m15 is None or m15.empty:
-        return None, None
-    tmp = m15.set_index("datetime").tz_convert(DAILY_TZ)
-    daily = tmp.resample("1D").agg({"open": "first", "high": "max", "low": "min", "close": "last"}).dropna()
-    if len(daily) < 2:
-        return None, None
-    daily = daily.reset_index()
-    daily["datetime"] = daily["datetime"].dt.tz_convert("UTC")
-    return daily, f"resampled M15 @ {DAILY_TZ}"
-
-
 # ---------------------------------------------------------------- strategy
 def _add_indicators(df: pd.DataFrame) -> pd.DataFrame:
     out = df.copy()
@@ -207,63 +194,89 @@ def _add_indicators(df: pd.DataFrame) -> pd.DataFrame:
     out["atr"] = tr.rolling(ATR_PERIOD, min_periods=ATR_PERIOD).mean()
 
     window = 2 * SWING_SPAN + 1
-    # a bar is a swing if it is the extreme of its own +-SPAN window; it only becomes usable SPAN bars later
-    swing_high = high.where(high == high.rolling(window, center=True).max()).shift(SWING_SPAN)
-    swing_low = low.where(low == low.rolling(window, center=True).min()).shift(SWING_SPAN)
-    out["swing_high"] = swing_high
-    out["swing_low"] = swing_low
-    out["level_high"] = swing_high.rolling(LOOKBACK, min_periods=1).max()
-    out["level_low"] = swing_low.rolling(LOOKBACK, min_periods=1).min()
+    # a swing is only usable SWING_SPAN bars after it forms - nothing here can see the future
+    out["swing_high"] = high.where(high == high.rolling(window, center=True).max()).shift(SWING_SPAN)
+    out["swing_low"] = low.where(low == low.rolling(window, center=True).min()).shift(SWING_SPAN)
     return out
 
 
-def daily_bias(daily: pd.DataFrame, moment: pd.Timestamp) -> int:
-    """+1 longs only, -1 shorts only, 0 no trades - decided by the two candles before `moment`."""
-    d = daily.copy()
-    d["datetime"] = pd.to_datetime(d["datetime"], utc=True)
-    past = d[d["datetime"] < pd.Timestamp(moment).normalize()]
-    if len(past) < 2:
-        return 0
-    yesterday = past.iloc[-1]
-    day_before = past.iloc[-2]
-    if yesterday["close"] > day_before["high"]:
-        return 1
-    if yesterday["close"] < day_before["low"]:
-        return -1
-    return 0
+def find_signal(df: pd.DataFrame, now_utc: pd.Timestamp,
+                max_age_minutes: int = STALE_MINUTES) -> dict[str, Any] | None:
+    """Replay the recent bars, rebuild gaps and swing lists, and return the newest valid setup.
 
+    Only CLOSED bars are considered (the caller drops the live bar), a swing point is only used once its
+    confirmation bar has closed, and a setup is only returned if its bar closed within `max_age_minutes`.
+    """
+    if len(df) < REPLAY_BARS + 10:
+        return None
+    start = len(df) - REPLAY_BARS
+    atr = df["atr"].to_numpy()
+    high, low, close = df["high"].to_numpy(), df["low"].to_numpy(), df["close"].to_numpy()
+    times = df["datetime"].to_numpy()
+    swing_high_col, swing_low_col = df["swing_high"].to_numpy(), df["swing_low"].to_numpy()
 
-def find_signal(df: pd.DataFrame, daily: pd.DataFrame) -> dict[str, Any] | None:
-    """Only the last CLOSED bar is examined; everything it uses was knowable when that bar closed."""
-    if len(df) < MIN_CANDLES_CALC:
-        return None
-    bar = df.iloc[-1]
-    bias = daily_bias(daily, bar["datetime"])
-    if bias == 0:
-        return None
-    atr = _safe_float(bar["atr"])
-    level_high = _safe_float(bar["level_high"])
-    level_low = _safe_float(bar["level_low"])
-    if atr is None or atr <= 0 or level_high is None or level_low is None:
-        return None
+    swing_lows: list[tuple[int, float]] = []
+    swing_highs: list[tuple[int, float]] = []
+    gaps: list[dict[str, Any]] = []
+    newest: dict[str, Any] | None = None
 
-    if bias > 0:
-        touched = _safe_float(bar["low"]) is not None and bar["low"] <= level_high <= bar["high"]
-        if touched and bar["close"] > level_high:
-            stop = level_low - STOP_BUFFER_ATR * atr
-            if bar["close"] - stop > MIN_RISK_ATR * atr:
-                return {"side": "BUY", "entry": float(bar["close"]), "stop": float(stop),
-                        "target": float(level_high + RR * (level_high - stop)),
-                        "candle": bar["datetime"], "atr": float(atr)}
-    else:
-        touched = _safe_float(bar["high"]) is not None and bar["low"] <= level_low <= bar["high"]
-        if touched and bar["close"] < level_low:
-            stop = level_high + STOP_BUFFER_ATR * atr
-            if stop - bar["close"] > MIN_RISK_ATR * atr:
-                return {"side": "SELL", "entry": float(bar["close"]), "stop": float(stop),
-                        "target": float(level_low - RR * (stop - level_low)),
-                        "candle": bar["datetime"], "atr": float(atr)}
-    return None
+    for i in range(start, len(df)):
+        if np.isfinite(swing_low_col[i]):
+            swing_lows.append((i, float(swing_low_col[i])))
+        if np.isfinite(swing_high_col[i]):
+            swing_highs.append((i, float(swing_high_col[i])))
+        swing_lows = swing_lows[-12:]
+        swing_highs = swing_highs[-12:]
+
+        if i >= 2:
+            if low[i] > high[i - 2]:
+                gaps.append({"lo": float(high[i - 2]), "hi": float(low[i]), "side": "long", "bar": i, "used": False})
+            if high[i] < low[i - 2]:
+                gaps.append({"lo": float(high[i]), "hi": float(low[i - 2]), "side": "short", "bar": i, "used": False})
+        gaps = [g for g in gaps if i - g["bar"] <= GAP_MAX_AGE][-25:]
+
+        a = atr[i]
+        if not np.isfinite(a) or len(swing_lows) < 2 or len(swing_highs) < 2:
+            continue
+
+        swept_low = any(i - b <= SWEEP_WINDOW and low[i] <= lv and close[i] > lv for b, lv in swing_lows[:-1])
+        swept_high = any(i - b <= SWEEP_WINDOW and high[i] >= hv and close[i] < hv for b, hv in swing_highs[:-1])
+
+        leg = abs(swing_highs[-1][1] - swing_lows[-1][1])
+        if leg <= 0:
+            continue
+        mid = (swing_highs[-1][1] + swing_lows[-1][1]) / 2.0
+
+        setup = None
+        if swept_low and close[i] < mid:
+            g = next((x for x in gaps if x["side"] == "long" and not x["used"]
+                      and low[i] <= x["hi"] and close[i] > x["lo"]), None)
+            if g:
+                stop = min(swing_lows[-1][1], g["lo"]) - STOP_BUFFER_ATR * a
+                if close[i] - stop > MIN_RISK_ATR * a:
+                    setup = {"side": "BUY", "entry": float(close[i]), "stop": float(stop),
+                             "target": float(close[i] + RR * (close[i] - stop)),
+                             "candle": times[i], "atr": float(a)}
+                    g["used"] = True
+        elif swept_high and close[i] > mid:
+            g = next((x for x in gaps if x["side"] == "short" and not x["used"]
+                      and high[i] >= x["lo"] and close[i] < x["hi"]), None)
+            if g:
+                stop = max(swing_highs[-1][1], g["hi"]) + STOP_BUFFER_ATR * a
+                if stop - close[i] > MIN_RISK_ATR * a:
+                    setup = {"side": "SELL", "entry": float(close[i]), "stop": float(stop),
+                             "target": float(close[i] - RR * (stop - close[i])),
+                             "candle": times[i], "atr": float(a)}
+                    g["used"] = True
+
+        if setup is not None:
+            bar_close = pd.Timestamp(times[i]) + pd.Timedelta(minutes=15)
+            age = (now_utc - bar_close).total_seconds() / 60.0
+            setup["age_minutes"] = round(age, 1)
+            if age <= max_age_minutes:
+                newest = setup
+
+    return newest
 
 
 # ---------------------------------------------------------------- telegram
@@ -312,8 +325,8 @@ def format_signal_message(sig: dict[str, Any], stamp: str, bias: str, source_lab
         f"الاتجاه: {arrow}\n"
         f"سعر الدخول: {sig['entry']:.2f}\n"
         f"وقف الخسارة: {sig['stop']:.2f}  (مسافة {risk:.2f})\n"
-        f"الهدف (3R): {sig['target']:.2f}\n"
-        f"التحيز اليومي: {bias}\n"
+        f"الهدف (2R): {sig['target']:.2f}\n"
+        f"عمر الإشارة: {bias}\n"
         f"المصدر: {source_label}\n"
         f"🗓 {stamp} ({LOCAL_TZ.key})"
     )
@@ -384,46 +397,92 @@ def _close(trade: dict[str, Any], reason: str, exit_price: float, bars_held: int
 
 
 # ---------------------------------------------------------------- market guard
-def get_market_guard_status(now_local: datetime) -> tuple[bool, str]:
-    """Market closed from Friday 23:00 local to Monday 08:00 local (gold weekend)."""
+def session_status(now_local: datetime) -> tuple[str, str]:
+    """Which mode the bot is in right now: 'weekend', 'night' or 'open', plus the note to show."""
     weekday = now_local.weekday()          # Monday 0 ... Sunday 6
-    if weekday == 5:
-        return True, "السبت - السوق مغلق"
-    if weekday == 6 and (now_local.hour < MARKET_OPEN_HOUR):
-        return True, "الأحد - السوق مغلق"
-    if weekday == 4 and now_local.hour >= 23:
-        return True, "الجمعة مساءً - السوق مغلق"
-    return False, ""
+    hour = now_local.hour + now_local.minute / 60.0
+    # weekend: Friday 22:00 -> Monday 10:00
+    if weekday == 4 and hour >= WORK_END_HOUR:
+        return "weekend", "الجمعة مساءً - السوق مغلق حتى الاثنين 10:00"
+    if weekday in (5, 6):
+        return "weekend", "عطلة نهاية الأسبوع - السوق مغلق حتى الاثنين 10:00"
+    if weekday == 0 and hour < WEEKEND_END_HOUR:
+        return "weekend", "صباح الاثنين - السوق يفتح الساعة 10:00"
+    # nightly ban outside working hours
+    if hour < WORK_START_HOUR:
+        return "night", f"خارج ساعات العمل - البوت يعود الساعة {WORK_START_HOUR}:00"
+    if hour >= WORK_END_HOUR:
+        return "night", f"انتهت ساعات العمل - البوت يعود غداً الساعة {WORK_START_HOUR}:00"
+    return "open", ""
 
 
-def handle_market_guard(state: dict[str, Any], now_local: datetime) -> bool:
-    closed, note = get_market_guard_status(now_local)
+def handle_session(state: dict[str, Any], now_local: datetime) -> bool:
+    """One clear notice per ban period, never a repeat. Returns True when the bot should stay quiet."""
+    mode, note = session_status(now_local)
+    today = now_local.date().isoformat()
     stamp = now_local.strftime("%Y-%m-%d %H:%M")
-    if closed:
-        if not state.get("market_closed_notified", False):
+
+    if mode == "weekend":
+        # one message per weekend, not one per day of it
+        weekend_key = (now_local - timedelta(days=(now_local.weekday() - 4) % 7)).date().isoformat()
+        if state.get("weekend_ban_notified") != weekend_key:
             msg = (f"🔴 إغلاق السوق — ذهب M15\n"
+                   f"━━━━━━━━━━━━━━━\n"
+                   f"الحالة: {note}\n"
+                   f"لا إشارات حتى إعادة الفتح\n"
+                   f"🗓 {stamp} ({LOCAL_TZ.key})")
+            if send_telegram(msg) is not None or not (TELEGRAM_TOKEN and TELEGRAM_CHAT_ID):
+                state["weekend_ban_notified"] = weekend_key
+                state["night_ban_notified"] = None
+                state["session_open_notified"] = None
+                save_state(state)
+        return True
+
+    if mode == "night":
+        if state.get("night_ban_notified") != today:
+            msg = (f"🌙 حظر ليلي — ذهب M15\n"
                    f"━━━━━━━━━━━━━━━\n"
                    f"الحالة: {note}\n"
                    f"🗓 {stamp} ({LOCAL_TZ.key})")
             if send_telegram(msg) is not None or not (TELEGRAM_TOKEN and TELEGRAM_CHAT_ID):
-                state["market_closed_notified"] = True
-                state["market_opened_notified"] = False
+                state["night_ban_notified"] = today
                 save_state(state)
         return True
-    if state.get("market_closed_notified", False) and not state.get("market_opened_notified", False):
-        msg = (f"🟢 افتتاح سوق موفق — ذهب M15\n"
+
+    # open: clear the ban flags and confirm once per day that the bot is back at work
+    changed = False
+    if state.get("weekend_ban_notified"):
+        state["weekend_ban_notified"] = None
+        changed = True
+    if state.get("night_ban_notified"):
+        state["night_ban_notified"] = None
+        changed = True
+    if state.get("session_open_notified") != today:
+        msg = (f"🟢 البوت يعمل — ذهب M15\n"
                f"━━━━━━━━━━━━━━━\n"
-               f"الحالة: السوق مفتوح وجاهز للمراقبة\n"
+               f"الحالة: داخل ساعات العمل ({WORK_START_HOUR}:00 - {WORK_END_HOUR}:00)\n"
                f"الزوج: {SYMBOL_TD} | الفريم: M15\n"
                f"🗓 {stamp} ({LOCAL_TZ.key})")
         if send_telegram(msg) is not None or not (TELEGRAM_TOKEN and TELEGRAM_CHAT_ID):
-            state["market_opened_notified"] = True
-            state["market_closed_notified"] = False
-            save_state(state)
+            state["session_open_notified"] = today
+            changed = True
+    if changed:
+        save_state(state)
     return False
 
 
-# ---------------------------------------------------------------- reports
+def notify_manual_start(state: dict[str, Any], now_local: datetime) -> None:
+    """Only a manual run (workflow_dispatch) posts this; hourly cron runs never do."""
+    stamp = now_local.strftime("%Y-%m-%d %H:%M")
+    mode, note = session_status(now_local)
+    msg = (f"✅ تم تشغيل البوت يدوياً — ذهب M15\n"
+           f"━━━━━━━━━━━━━━━\n"
+           f"الاستراتيجية: سحب سيولة + فجوة سعرية + ديسكاونت (هدف 2R)\n"
+           f"الحالة الآن: {'السوق مفتوح — يراقب الإشارات' if mode == 'open' else note}\n"
+           f"🗓 {stamp} ({LOCAL_TZ.key})")
+    send_telegram(msg)
+
+
 def _closed_between(trades: list[dict[str, Any]], start: datetime, end: datetime) -> list[dict[str, Any]]:
     out = []
     for t in trades:
@@ -441,40 +500,73 @@ def _report_block(title: str, trades: list[dict[str, Any]]) -> str:
     wins = sum(1 for t in trades if t.get("pnl_r", 0) > 0)
     losses = sum(1 for t in trades if t.get("pnl_r", 0) < 0)
     net_r = sum(t.get("pnl_r", 0) for t in trades)
+    win_rate = (100.0 * wins / n) if n else 0.0
     return (f"{title}\n"
             f"الصفقات: {n} | ربح: {wins} | خسارة: {losses}\n"
+            f"نسبة الفوز: {win_rate:.1f}%\n"
             f"صافي R: {net_r:+.2f}")
 
 
 def maybe_send_reports(state: dict[str, Any], now_local: datetime) -> None:
-    if now_local.hour != REPORT_HOUR or now_local.minute < REPORT_MINUTE:
-        return
-    today = now_local.date().isoformat()
-    if state.get("last_report_date") == today:
-        return
+    """Daily at 22:05, weekly on Friday at 22:10, monthly on the 1st at 22:15. Each posts once."""
     trades = state.get("closed_trades", [])
-    day_start = now_local.replace(hour=0, minute=0, second=0, microsecond=0)
-    week_start = day_start - timedelta(days=day_start.weekday())
-    month_start = day_start.replace(day=1)
+    today = now_local.date().isoformat()
     stamp = now_local.strftime("%Y-%m-%d %H:%M")
-    parts = ["📊 تقرير ذهب M15 — الاستراتيجية الجديدة",
-             "━━━━━━━━━━━━━━━",
-             _report_block("اليوم:", _closed_between(trades, day_start, now_local + timedelta(minutes=1))),
-             _report_block("هذا الأسبوع:", _closed_between(trades, week_start, now_local + timedelta(minutes=1))),
-             _report_block("هذا الشهر:", _closed_between(trades, month_start, now_local + timedelta(minutes=1))),
-             f"🗓 {stamp} ({LOCAL_TZ.key})"]
-    if send_telegram("\n".join(parts)) is not None or not (TELEGRAM_TOKEN and TELEGRAM_CHAT_ID):
-        state["last_report_date"] = today
-        save_state(state)
+    minute_now = now_local.hour * 60 + now_local.minute
+
+    def due(hour: int, minute: int) -> bool:
+        return minute_now >= hour * 60 + minute
+
+    # ---- daily
+    if due(REPORT_HOUR, REPORT_MINUTE) and state.get("last_daily_report") != today:
+        day_start = now_local.replace(hour=0, minute=0, second=0, microsecond=0)
+        msg = ("📊 التقرير اليومي — ذهب M15\n"
+               "━━━━━━━━━━━━━━━\n"
+               + _report_block("اليوم:", _closed_between(trades, day_start, now_local + timedelta(minutes=1)))
+               + f"\n🗓 {stamp} ({LOCAL_TZ.key})")
+        if send_telegram(msg) is not None or not (TELEGRAM_TOKEN and TELEGRAM_CHAT_ID):
+            state["last_daily_report"] = today
+            save_state(state)
+
+    # ---- weekly (Friday, after the 22:00 close)
+    week_key = f"{now_local.isocalendar().year}-W{now_local.isocalendar().week:02d}"
+    if (now_local.weekday() == 4 and due(WEEKLY_REPORT_HOUR, WEEKLY_REPORT_MINUTE)
+            and state.get("last_weekly_report") != week_key):
+        week_start = now_local.replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=4)
+        msg = ("📊 التقرير الأسبوعي — ذهب M15\n"
+               "━━━━━━━━━━━━━━━\n"
+               + _report_block("هذا الأسبوع:", _closed_between(trades, week_start, now_local + timedelta(minutes=1)))
+               + f"\n🗓 {stamp} ({LOCAL_TZ.key})")
+        if send_telegram(msg) is not None or not (TELEGRAM_TOKEN and TELEGRAM_CHAT_ID):
+            state["last_weekly_report"] = week_key
+            save_state(state)
+
+    # ---- monthly (1st)
+    month_key = f"{now_local.year}-{now_local.month:02d}"
+    if (now_local.day == 1 and due(MONTHLY_REPORT_HOUR, MONTHLY_REPORT_MINUTE)
+            and state.get("last_monthly_report") != month_key):
+        prev_month_end = now_local.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        prev_month_start = (prev_month_end - timedelta(days=1)).replace(day=1)
+        msg = ("📊 التقرير الشهري — ذهب M15\n"
+               "━━━━━━━━━━━━━━━\n"
+               + _report_block("الشهر الماضي:", _closed_between(trades, prev_month_start, prev_month_end))
+               + f"\n🗓 {stamp} ({LOCAL_TZ.key})")
+        if send_telegram(msg) is not None or not (TELEGRAM_TOKEN and TELEGRAM_CHAT_ID):
+            state["last_monthly_report"] = month_key
+            save_state(state)
 
 
-# ---------------------------------------------------------------- main
 def main() -> int:
     state = load_state()
     now_local = datetime.now(LOCAL_TZ)
 
-    if handle_market_guard(state, now_local):
-        print("[OK] market closed; nothing to do.")
+    manual = os.getenv("MANUAL_RUN", "").strip().lower() in ("1", "true", "yes", "on")
+    if manual:
+        notify_manual_start(state, now_local)
+
+    if handle_session(state, now_local):
+        print(f"[OK] session gate: {session_status(now_local)[0]} - staying quiet.")
+        maybe_send_reports(state, now_local)
         return 0
 
     df, source = fetch_twelvedata_m15(outputsize=500)
@@ -494,8 +586,6 @@ def main() -> int:
 
     df = _add_indicators(df)
 
-    daily, daily_source = fetch_daily_candles(df)
-
     active = state.get("active_trade")
     if isinstance(active, dict):
         updated, closed = evaluate_active_trade(active, df, source or "unknown")
@@ -510,19 +600,15 @@ def main() -> int:
         print("tracking active trade — no new signal this run")
         return 0
 
-    if daily is None:
-        print("[WARN] daily candles unavailable; cannot compute the bias this run.")
-        return 0
-
-    sig = find_signal(df, daily)
+    sig = find_signal(df, now_utc)
     if sig is None:
         print(f"[OK] checked {source} at {df['datetime'].iloc[-1]} — no setup.")
         maybe_send_reports(state, now_local)
         return 0
 
-    bias_ar = "شراء فقط" if sig["side"] == "BUY" else "بيع فقط"
+    bias_ar = f"اكتمل قبل {sig.get('age_minutes', 0):.0f} دقيقة"
     stamp = datetime.now(LOCAL_TZ).strftime("%Y-%m-%d %H:%M")
-    msg = format_signal_message(sig, stamp, bias_ar, f"{source} / {daily_source}")
+    msg = format_signal_message(sig, stamp, bias_ar, source or "unknown")
     msg_id = send_telegram(msg)
 
     state["active_trade"] = {

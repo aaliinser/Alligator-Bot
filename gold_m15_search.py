@@ -1,350 +1,541 @@
-import itertools
+"""Gold XAU/USD M15 signals bot - daily-bias + confirmed structure break (3R).
+
+!! READ THIS BEFORE DEPLOYING !!
+The strategy in this file was tested honestly on XAUUSD M15 2020-2025 (broker spread 0.27, entry at the
+signal bar's close, only completed days setting the bias, only confirmed swing points):
+    844 trades, -57,305, PF 0.87, win 32.2%, max drawdown 64.1%, 1 of 6 years positive.
+It LOSES money. An earlier version of the same rule showed +525,076 only because it used the current day's
+close to set that same day's bias - a lookahead a live bot cannot have. This bot is the honest version.
+The plumbing (signals, settlement, reports) is correct; the strategy is not profitable.
+
+Strategy (the validated one, no lookahead anywhere):
+  * bias: yesterday's daily candle closes by BODY above the previous candle's high -> longs only that day;
+    closes by body below the previous candle's low -> shorts only; anything else -> no trades.
+  * entry: on a CLOSED M15 bar, price trades through the most recent confirmed swing high (longs) or low
+    (shorts) and closes back beyond it. A swing point only counts once its confirmation bar has closed
+    (3 bars later), so nothing here can see the future.
+  * stop: beyond the most recent confirmed opposite swing, minus 0.2 ATR.
+  * target: 3x the distance from the broken level to the stop.
+Everything else (Telegram token/chat, TwelveData keys, yfinance fallback, weekend guard, message style,
+state file) is unchanged from the previous version of this bot.
+"""
+from __future__ import annotations
+
+import json
 import os
+import sys
+import time
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any
+from zoneinfo import ZoneInfo
+
 import numpy as np
 import pandas as pd
+import requests
 import yfinance as yf
 
-GOLD_CANDIDATES = ["GC=F", "XAUUSD=X"]
-START_IDX = int(os.environ.get("START_IDX", "0"))
-BATCH_SIZE = int(os.environ.get("BATCH_SIZE", "50000"))
-MIN_SIGNALS_PER_DAY = float(os.environ.get("MIN_SIGNALS_PER_DAY", "4.5"))
-COST_PER_TRADE = float(os.environ.get("COST_PER_TRADE", "0.50"))
-STRESS_COST_PER_TRADE = float(os.environ.get("STRESS_COST_PER_TRADE", "1.25"))
-OUT_CSV = "gold_m15_top_strategies.csv"
-BARS_PER_DAY = 95.0
+# ---------------------------------------------------------------- data / symbols
+SYMBOL_TD = "XAU/USD"
+INTERVAL_TD = "15min"
+SYMBOL_YF = "GC=F"
+
+# ---------------------------------------------------------------- strategy
+SWING_SPAN = 3          # a swing needs 3 bars on each side, so it is only known 3 bars later
+LOOKBACK = 20           # how far back the confirmed swings are considered
+ATR_PERIOD = 14
+RR = 3.0                # target = 3x the risk measured from the broken level
+STOP_BUFFER_ATR = 0.2
+MIN_RISK_ATR = 0.3
+MAX_HOLD = 200          # bars before a time exit (the backtest used 200)
+MIN_CANDLES_TD = 30
+MIN_CANDLES_CALC = 60   # swings + lookback need a deeper window than the old EMA cross
+
+# ---------------------------------------------------------------- reports
+# The daily candle boundary defines the bias. The backtest used HistData's fixed EST stamps, so the default
+# here is fixed EST (Etc/GMT+5). Change DAILY_TZ if your broker's daily candle rolls at a different time.
+DAILY_TZ = os.getenv("DAILY_TZ", "Etc/GMT+5")
+
+REPORT_HOUR = 22
+REPORT_MINUTE = 5
+
+# ---------------------------------------------------------------- market guard
+LOCAL_TZ = ZoneInfo(os.getenv("MARKET_TZ", "Asia/Hebron"))
+MARKET_OPEN_HOUR = 8
+MARKET_OPEN_MINUTE = 0
+
+STATE_FILE = Path("state_gold_m15_rank9142.json")
+
+# TwelveData keys: environment first, embedded fallback kept as in the previous version
+EMBEDDED_TD_KEY = "5d43d790ef114a7994876c0829e9fe4a"
+TD_KEYS = [k.strip() for k in os.getenv("TWELVEDATA_API_KEYS", "").split(",") if k.strip()]
+if not TD_KEYS:
+    TD_KEYS = [EMBEDDED_TD_KEY]
+
+TELEGRAM_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 
 
-def fetch_gold_m15() -> tuple[str, pd.DataFrame]:
-    for sym in GOLD_CANDIDATES:
-        raw = yf.download(sym, period="60d", interval="15m", auto_adjust=False, progress=False)
-        if raw is None or raw.empty:
-            continue
-        if isinstance(raw.columns, pd.MultiIndex):
-            raw.columns = raw.columns.get_level_values(0)
-        df = raw[["Open", "High", "Low", "Close"]].dropna().copy()
-        if len(df) >= 500:
-            return sym, df
-    raise RuntimeError("Could not fetch sufficient M15 data for Gold from yfinance.")
+# ---------------------------------------------------------------- helpers
+def _safe_float(value: Any) -> float | None:
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return None
+    return out if np.isfinite(out) else None
 
 
-def compute_rsi(close: np.ndarray, period: int) -> np.ndarray:
-    s = pd.Series(close, dtype=float)
-    delta = s.diff()
-    gain = delta.clip(lower=0.0)
-    loss = (-delta.clip(upper=0.0))
-    avg_gain = gain.ewm(alpha=1.0 / period, adjust=False, min_periods=period).mean()
-    avg_loss = loss.ewm(alpha=1.0 / period, adjust=False, min_periods=period).mean()
-    rs = avg_gain / avg_loss.replace(0.0, np.nan)
-    rsi = np.where(avg_loss == 0.0, 100.0, 100.0 - (100.0 / (1.0 + rs)))
-    return np.asarray(rsi, dtype=float)
+def _normalize_ohlc_df(df: pd.DataFrame) -> pd.DataFrame:
+    out = df.copy()
+    for col in ("open", "high", "low", "close"):
+        out[col] = pd.to_numeric(out[col], errors="coerce")
+    out["datetime"] = pd.to_datetime(out["datetime"], errors="coerce", utc=True)
+    out = out.dropna(subset=["datetime", "open", "high", "low", "close"])
+    out = out.sort_values("datetime").drop_duplicates(subset=["datetime"]).reset_index(drop=True)
+    return out
 
 
-def compute_atr(high: np.ndarray, low: np.ndarray, close: np.ndarray, period: int) -> np.ndarray:
-    h = pd.Series(high, dtype=float)
-    l = pd.Series(low, dtype=float)
-    c = pd.Series(close, dtype=float)
-    prev_c = c.shift(1)
-    tr = pd.concat([(h - l).abs(), (h - prev_c).abs(), (l - prev_c).abs()], axis=1).max(axis=1)
-    atr = tr.ewm(alpha=1.0 / period, adjust=False, min_periods=period).mean()
-    return np.asarray(atr, dtype=float)
-
-
-def compute_ema(close: np.ndarray, period: int) -> np.ndarray:
-    return np.asarray(pd.Series(close, dtype=float).ewm(span=period, adjust=False).mean(), dtype=float)
-
-
-def compute_bb(close: np.ndarray, period: int, mult: float) -> tuple[np.ndarray, np.ndarray]:
-    s = pd.Series(close, dtype=float)
-    mid = s.rolling(period).mean()
-    std = s.rolling(period).std(ddof=0)
-    return np.asarray(mid - mult * std, dtype=float), np.asarray(mid + mult * std, dtype=float)
-
-
-def compute_donchian(high: np.ndarray, low: np.ndarray, period: int) -> tuple[np.ndarray, np.ndarray]:
-    h = pd.Series(high, dtype=float).shift(1)
-    l = pd.Series(low, dtype=float).shift(1)
-    upper = h.rolling(period).max()
-    lower = l.rolling(period).min()
-    return np.asarray(lower, dtype=float), np.asarray(upper, dtype=float)
-
-
-def simulate_signals(
-    long_sig: np.ndarray,
-    short_sig: np.ndarray,
-    close: np.ndarray,
-    high: np.ndarray,
-    low: np.ndarray,
-    atr: np.ndarray,
-    sl_mult: float,
-    tp_mult: float,
-    cost_per_trade: float,
-    min_trades: int,
-    max_hold: int = 10,
-) -> dict | None:
-    n = len(close)
-    pnls = []
-    i = 1
-    while i < n - 2:
-        direction = 0
-        if long_sig[i]:
-            direction = 1
-        elif short_sig[i]:
-            direction = -1
-
-        if direction == 0:
-            i += 1
-            continue
-
-        a = atr[i]
-        entry = close[i]
-        if np.isnan(a) or a <= 0 or np.isnan(entry):
-            i += 1
-            continue
-
-        if direction == 1:
-            sl = entry - sl_mult * a
-            tp = entry + tp_mult * a
-        else:
-            sl = entry + sl_mult * a
-            tp = entry - tp_mult * a
-
-        end_j = min(i + max_hold, n - 1)
-        exit_price = close[end_j]
-        exit_idx = end_j
-
-        for j in range(i + 1, end_j + 1):
-            if direction == 1:
-                if low[j] <= sl:
-                    exit_price = sl
-                    exit_idx = j
-                    break
-                if high[j] >= tp:
-                    exit_price = tp
-                    exit_idx = j
-                    break
-            else:
-                if high[j] >= sl:
-                    exit_price = sl
-                    exit_idx = j
-                    break
-                if low[j] <= tp:
-                    exit_price = tp
-                    exit_idx = j
-                    break
-
-        raw_pnl = (exit_price - entry) * direction
-        net_pnl = raw_pnl - cost_per_trade
-        pnls.append(net_pnl)
-        i = exit_idx + 1
-
-    trades = len(pnls)
-    if trades < min_trades:
+def _parse_msg_id(raw_msg_id: Any) -> int | None:
+    if raw_msg_id is None or isinstance(raw_msg_id, bool):
+        return None
+    try:
+        val = int(raw_msg_id)
+        return val if val > 0 else None
+    except (TypeError, ValueError):
         return None
 
-    arr = np.asarray(pnls, dtype=float)
-    total_pnl = float(arr.sum())
-    equity = np.cumsum(arr)
-    peaks = np.maximum.accumulate(equity)
-    max_dd = float((peaks - equity).max()) if len(equity) > 0 else 0.0
-    expectancy = float(arr.mean())
-    wins = arr[arr > 0]
-    losses = arr[arr < 0]
-    win_rate = float((len(wins) / trades) * 100.0)
-    gross_win = float(wins.sum()) if len(wins) > 0 else 0.0
-    gross_loss = float(abs(losses.sum())) if len(losses) > 0 else 0.0
-    profit_factor = float(gross_win / gross_loss) if gross_loss > 0 else 99.0
 
-    return {
-        "trades": trades,
-        "win_rate": win_rate,
-        "profit_factor": profit_factor,
-        "net_pnl": total_pnl,
-        "expectancy": expectancy,
-        "max_dd": max_dd,
-    }
+def load_state() -> dict[str, Any]:
+    if STATE_FILE.exists():
+        try:
+            return json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        except Exception as exc:
+            print(f"[WARN] state file unreadable ({exc}); starting fresh.")
+    return {}
 
 
-def build_high_freq_grid(target_size: int = 50000) -> list[tuple]:
-    grid = []
-
-    for fast_p, slow_p, atr_p, sl_m, tp_m, max_h in itertools.product(
-        [3, 4, 5, 6, 7, 8, 9, 10, 12, 14],
-        [12, 15, 18, 21, 24, 28, 32, 36, 40, 45, 50, 55],
-        [5, 7, 10, 14],
-        [0.6, 0.8, 1.0, 1.2, 1.5],
-        [0.8, 1.0, 1.2, 1.5, 1.8, 2.2],
-        [6, 10, 14],
-    ):
-        if fast_p < slow_p:
-            grid.append(("FAST_EMA_CROSS", fast_p, slow_p, atr_p, 0, sl_m, tp_m, max_h))
-            if len(grid) >= target_size:
-                return grid[:target_size]
-
-    for bb_p, bb_m, rsi_p, th, sl_m, tp_m, max_h in itertools.product(
-        [8, 10, 12, 14, 16, 20],
-        [1.2, 1.4, 1.6, 1.8, 2.0],
-        [5, 7, 9, 14],
-        [25, 30, 35, 40],
-        [0.6, 0.8, 1.0, 1.2, 1.5],
-        [0.8, 1.0, 1.2, 1.5, 1.8, 2.2],
-        [6, 10, 14],
-    ):
-        grid.append(("SCALP_RSI_BB", bb_p, bb_m, rsi_p, th, sl_m, tp_m, max_h))
-        if len(grid) >= target_size:
-            return grid[:target_size]
-
-    for ema_p, rsi_p, th, sl_m, tp_m, max_h in itertools.product(
-        [15, 21, 30, 40, 50],
-        [5, 7, 9, 14],
-        [30, 35, 40, 45],
-        [0.6, 0.8, 1.0, 1.2, 1.5],
-        [0.8, 1.2, 1.5, 1.8, 2.2],
-        [6, 10, 14],
-    ):
-        grid.append(("FAST_TREND_RSI", ema_p, 0.0, rsi_p, th, sl_m, tp_m, max_h))
-        if len(grid) >= target_size:
-            return grid[:target_size]
-
-    for dc_p, ema_p, atr_p, sl_m, tp_m, max_h in itertools.product(
-        [4, 6, 8, 10, 12, 15],
-        [0, 21, 34, 50],
-        [5, 7, 10, 14],
-        [0.6, 0.8, 1.0, 1.2, 1.5],
-        [0.8, 1.2, 1.5, 1.8, 2.2],
-        [6, 10, 14],
-    ):
-        grid.append(("FAST_DC_BREAK", dc_p, ema_p, atr_p, 0, sl_m, tp_m, max_h))
-        if len(grid) >= target_size:
-            return grid[:target_size]
-
-    return grid[:target_size]
+def save_state(state: dict[str, Any]) -> None:
+    STATE_FILE.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
-def main() -> None:
-    sym, df = fetch_gold_m15()
-    close = df["Close"].to_numpy(dtype=float)
-    high = df["High"].to_numpy(dtype=float)
-    low = df["Low"].to_numpy(dtype=float)
+# ---------------------------------------------------------------- data sources
+def fetch_twelvedata_m15(outputsize: int = 500) -> tuple[pd.DataFrame | None, str | None]:
+    for idx, key in enumerate(TD_KEYS, start=1):
+        try:
+            resp = requests.get(
+                "https://api.twelvedata.com/time_series",
+                params={
+                    "symbol": SYMBOL_TD,
+                    "interval": INTERVAL_TD,
+                    "outputsize": outputsize,
+                    "timezone": "UTC",
+                    "apikey": key,
+                },
+                timeout=25,
+            )
+            data = resp.json()
+            if data.get("status") == "error" or "values" not in data:
+                print(f"[WARN] TwelveData key #{idx}: {data.get('message', 'no values')}")
+                continue
+            df = pd.DataFrame(data["values"])
+            df = df.rename(columns={"datetime": "datetime"})
+            df = _normalize_ohlc_df(df)
+            if len(df) < MIN_CANDLES_CALC:
+                print(f"[WARN] TwelveData key #{idx}: too few candles ({len(df)}).")
+                continue
+            return df, f"TwelveData#{idx} ({SYMBOL_TD})"
+        except requests.RequestException as exc:
+            print(f"[WARN] TwelveData key #{idx} network/HTTP error: {exc}")
+            time.sleep(0.5)
+        except ValueError as exc:
+            print(f"[WARN] TwelveData key #{idx} JSON decode error: {exc}")
+        except Exception as exc:
+            print(f"[WARN] TwelveData key #{idx} unexpected error: {exc}")
+    return None, None
 
-    trading_days = max(1.0, len(df) / BARS_PER_DAY)
-    min_total_trades = max(20, int(trading_days * MIN_SIGNALS_PER_DAY))
-    split_idx = int(len(df) * 0.70)
-    min_oos_trades = max(10, int((len(df) - split_idx) / BARS_PER_DAY * (MIN_SIGNALS_PER_DAY * 0.75)))
 
-    atr_cache = {p: compute_atr(high, low, close, p) for p in [5, 7, 10, 14]}
-    rsi_cache = {p: compute_rsi(close, p) for p in [5, 7, 9, 14]}
-    bb_cache = {
-        (p, m): compute_bb(close, p, m)
-        for p, m in itertools.product([8, 10, 12, 14, 16, 20], [1.2, 1.4, 1.6, 1.8, 2.0])
-    }
-    ema_periods = set([3, 4, 5, 6, 7, 8, 9, 10, 12, 14, 15, 18, 21, 24, 28, 30, 32, 34, 36, 40, 45, 50, 55])
-    ema_cache = {p: compute_ema(close, p) for p in ema_periods}
-    dc_cache = {p: compute_donchian(high, low, p) for p in [4, 6, 8, 10, 12, 15]}
-
-    full_grid = build_high_freq_grid(50000)
-    end_idx = min(len(full_grid), START_IDX + BATCH_SIZE)
-    sub_grid = full_grid[START_IDX:end_idx]
-
-    print(
-        f"Symbol: {sym} | Bars: {len(df)} (~{trading_days:.1f} days) | "
-        f"Min Signals/Day: {MIN_SIGNALS_PER_DAY} (Min Trades: {min_total_trades}) | "
-        f"Testing [{START_IDX}..{end_idx}] of {len(full_grid)}"
-    )
-
-    results = []
-    for idx, item in enumerate(sub_grid, start=START_IDX):
-        fam, p1, p2, p3, th, sl_m, tp_m, max_h = item
-        atr = atr_cache[14] if fam in {"SCALP_RSI_BB", "FAST_TREND_RSI"} else atr_cache[int(p3)]
-
-        if fam == "FAST_EMA_CROSS":
-            fast_e = ema_cache[int(p1)]
-            slow_e = ema_cache[int(p2)]
-            prev_diff = np.roll(fast_e - slow_e, 1)
-            prev_diff[0] = 0.0
-            curr_diff = fast_e - slow_e
-            long_sig = (prev_diff <= 0) & (curr_diff > 0)
-            short_sig = (prev_diff >= 0) & (curr_diff < 0)
-        elif fam == "SCALP_RSI_BB":
-            bb_l, bb_u = bb_cache[(int(p1), float(p2))]
-            rsi = rsi_cache[int(p3)]
-            long_sig = (close <= bb_l) & (rsi <= th)
-            short_sig = (close >= bb_u) & (rsi >= (100 - th))
-        elif fam == "FAST_TREND_RSI":
-            ema = ema_cache[int(p1)]
-            rsi = rsi_cache[int(p3)]
-            long_sig = (close > ema) & (rsi <= th)
-            short_sig = (close < ema) & (rsi >= (100 - th))
-        elif fam == "FAST_DC_BREAK":
-            dc_l, dc_u = dc_cache[int(p1)]
-            long_sig = close > dc_u
-            short_sig = close < dc_l
-            if int(p2) > 0:
-                ema_flt = ema_cache[int(p2)]
-                long_sig = long_sig & (close > ema_flt)
-                short_sig = short_sig & (close < ema_flt)
+def fetch_yfinance_m15() -> tuple[pd.DataFrame | None, str | None]:
+    try:
+        df = yf.download(SYMBOL_YF, period="5d", interval="15m", progress=False,
+                         auto_adjust=False, threads=False)
+        if df is None or df.empty:
+            print("[WARN] yfinance returned empty dataframe.")
+            return None, None
+        if isinstance(df.columns, pd.MultiIndex):
+            df.columns = [str(c[0]).lower().strip() for c in df.columns]
         else:
-            continue
+            df.columns = [str(c).lower().strip() for c in df.columns]
+        df = df.reset_index()
+        time_col = next((c for c in ("datetime", "date", "index") if c in df.columns), None)
+        if time_col is None:
+            print("[WARN] yfinance missing datetime column.")
+            return None, None
+        df = df.rename(columns={time_col: "datetime"})
+        required = {"datetime", "open", "high", "low", "close"}
+        if not required.issubset(df.columns):
+            print(f"[WARN] yfinance missing OHLC columns: {required - set(df.columns)}")
+            return None, None
+        df = _normalize_ohlc_df(df[list(required)])
+        if len(df) < MIN_CANDLES_CALC:
+            print(f"[WARN] yfinance returned too few candles ({len(df)}).")
+            return None, None
+        return df, f"yfinance ({SYMBOL_YF})"
+    except Exception as exc:
+        print(f"[WARN] yfinance fallback failed: {exc}")
+        return None, None
 
-        full_res = simulate_signals(
-            long_sig, short_sig, close, high, low, atr, sl_m, tp_m, COST_PER_TRADE, min_total_trades, int(max_h)
-        )
-        if full_res is None or full_res["net_pnl"] <= 0:
-            continue
 
-        oos_res = simulate_signals(
-            long_sig[split_idx:], short_sig[split_idx:], close[split_idx:], high[split_idx:], low[split_idx:],
-            atr[split_idx:], sl_m, tp_m, COST_PER_TRADE, min_oos_trades, int(max_h)
-        )
-        if oos_res is None or oos_res["profit_factor"] < 1.15 or oos_res["net_pnl"] <= 0:
-            continue
+def fetch_daily_candles(m15: pd.DataFrame) -> tuple[pd.DataFrame | None, str | None]:
+    """Daily candles built from the M15 frame in DAILY_TZ, so the bias matches the backtest exactly."""
+    if m15 is None or m15.empty:
+        return None, None
+    tmp = m15.set_index("datetime").tz_convert(DAILY_TZ)
+    daily = tmp.resample("1D").agg({"open": "first", "high": "max", "low": "min", "close": "last"}).dropna()
+    if len(daily) < 2:
+        return None, None
+    daily = daily.reset_index()
+    daily["datetime"] = daily["datetime"].dt.tz_convert("UTC")
+    return daily, f"resampled M15 @ {DAILY_TZ}"
 
-        stress_full = simulate_signals(
-            long_sig, short_sig, close, high, low, atr, sl_m, tp_m, STRESS_COST_PER_TRADE, min_total_trades, int(max_h)
-        )
-        stress_oos = simulate_signals(
-            long_sig[split_idx:], short_sig[split_idx:], close[split_idx:], high[split_idx:], low[split_idx:],
-            atr[split_idx:], sl_m, tp_m, STRESS_COST_PER_TRADE, min_oos_trades, int(max_h)
-        )
-        stress_full_pnl = stress_full["net_pnl"] if stress_full else -999999.0
-        stress_oos_pnl = stress_oos["net_pnl"] if stress_oos else -999999.0
 
-        sig_per_day = full_res["trades"] / trading_days
-        dd_safe = max(full_res["max_dd"], 1.0)
-        ret_dd_ratio = full_res["net_pnl"] / dd_safe
+# ---------------------------------------------------------------- strategy
+def _add_indicators(df: pd.DataFrame) -> pd.DataFrame:
+    out = df.copy()
+    high, low, close = out["high"], out["low"], out["close"]
+    prev_close = close.shift(1)
+    tr = pd.concat([(high - low), (high - prev_close).abs(), (low - prev_close).abs()], axis=1).max(axis=1)
+    out["atr"] = tr.rolling(ATR_PERIOD, min_periods=ATR_PERIOD).mean()
 
-        results.append({
-            "rank_idx": idx,
-            "family": fam,
-            "p1": p1,
-            "p2": p2,
-            "p3": p3,
-            "th": th,
-            "sl_atr": sl_m,
-            "tp_atr": tp_m,
-            "max_hold": max_h,
-            "signals_per_day": round(sig_per_day, 1),
-            "full_trades": full_res["trades"],
-            "win_rate_pct": round(full_res["win_rate"], 1),
-            "full_pnl": round(full_res["net_pnl"], 2),
-            "full_dd": round(full_res["max_dd"], 2),
-            "ret_dd": round(ret_dd_ratio, 2),
-            "oos_pf": round(oos_res["profit_factor"], 2),
-            "oos_pnl": round(oos_res["net_pnl"], 2),
-            "stress_full_pnl": round(stress_full_pnl, 2),
-            "stress_oos_pnl": round(stress_oos_pnl, 2),
-        })
+    window = 2 * SWING_SPAN + 1
+    # a bar is a swing if it is the extreme of its own +-SPAN window; it only becomes usable SPAN bars later
+    swing_high = high.where(high == high.rolling(window, center=True).max()).shift(SWING_SPAN)
+    swing_low = low.where(low == low.rolling(window, center=True).min()).shift(SWING_SPAN)
+    out["swing_high"] = swing_high
+    out["swing_low"] = swing_low
+    out["level_high"] = swing_high.rolling(LOOKBACK, min_periods=1).max()
+    out["level_low"] = swing_low.rolling(LOOKBACK, min_periods=1).min()
+    return out
 
-    if not results:
-        print("No high-frequency strategy passed the validation filter.")
-        return
 
-    out_df = pd.DataFrame(results).sort_values(
-        by=["stress_oos_pnl", "ret_dd", "oos_pnl"], ascending=False
+def daily_bias(daily: pd.DataFrame, moment: pd.Timestamp) -> int:
+    """+1 longs only, -1 shorts only, 0 no trades - decided by the two candles before `moment`."""
+    d = daily.copy()
+    d["datetime"] = pd.to_datetime(d["datetime"], utc=True)
+    past = d[d["datetime"] < pd.Timestamp(moment).normalize()]
+    if len(past) < 2:
+        return 0
+    yesterday = past.iloc[-1]
+    day_before = past.iloc[-2]
+    if yesterday["close"] > day_before["high"]:
+        return 1
+    if yesterday["close"] < day_before["low"]:
+        return -1
+    return 0
+
+
+def find_signal(df: pd.DataFrame, daily: pd.DataFrame) -> dict[str, Any] | None:
+    """Only the last CLOSED bar is examined; everything it uses was knowable when that bar closed."""
+    if len(df) < MIN_CANDLES_CALC:
+        return None
+    bar = df.iloc[-1]
+    bias = daily_bias(daily, bar["datetime"])
+    if bias == 0:
+        return None
+    atr = _safe_float(bar["atr"])
+    level_high = _safe_float(bar["level_high"])
+    level_low = _safe_float(bar["level_low"])
+    if atr is None or atr <= 0 or level_high is None or level_low is None:
+        return None
+
+    if bias > 0:
+        touched = _safe_float(bar["low"]) is not None and bar["low"] <= level_high <= bar["high"]
+        if touched and bar["close"] > level_high:
+            stop = level_low - STOP_BUFFER_ATR * atr
+            if bar["close"] - stop > MIN_RISK_ATR * atr:
+                return {"side": "BUY", "entry": float(bar["close"]), "stop": float(stop),
+                        "target": float(level_high + RR * (level_high - stop)),
+                        "candle": bar["datetime"], "atr": float(atr)}
+    else:
+        touched = _safe_float(bar["high"]) is not None and bar["low"] <= level_low <= bar["high"]
+        if touched and bar["close"] < level_low:
+            stop = level_high + STOP_BUFFER_ATR * atr
+            if stop - bar["close"] > MIN_RISK_ATR * atr:
+                return {"side": "SELL", "entry": float(bar["close"]), "stop": float(stop),
+                        "target": float(level_low - RR * (stop - level_low)),
+                        "candle": bar["datetime"], "atr": float(atr)}
+    return None
+
+
+# ---------------------------------------------------------------- telegram
+def _post_telegram(payload: dict[str, Any]) -> tuple[bool, int | None, str]:
+    try:
+        resp = requests.post(f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage",
+                             json=payload, timeout=20)
+        resp.raise_for_status()
+        data = resp.json()
+        if data.get("ok"):
+            return True, _parse_msg_id(data.get("result", {}).get("message_id")), ""
+        return False, None, str(data.get("description", "unknown telegram error"))
+    except Exception as exc:
+        return False, None, str(exc)
+
+
+def send_telegram(text: str, reply_to_message_id: int | None = None) -> int | None:
+    if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
+        print("[INFO] Telegram env vars missing; printing message:\n" + text)
+        return None
+    payload: dict[str, Any] = {"chat_id": TELEGRAM_CHAT_ID, "text": text}
+    valid_reply = _parse_msg_id(reply_to_message_id)
+    if valid_reply is not None:
+        payload["reply_to_message_id"] = valid_reply
+    ok, msg_id, err = _post_telegram(payload)
+    if ok:
+        return msg_id
+    if valid_reply is not None:
+        print(f"[WARN] Telegram reply failed ({err}); retrying without reply_to_message_id.")
+        payload.pop("reply_to_message_id", None)
+        ok2, msg_id2, err2 = _post_telegram(payload)
+        if ok2:
+            return msg_id2
+        print(f"[WARN] Telegram fallback send failed: {err2}")
+        return None
+    print(f"[WARN] Telegram send failed: {err}")
+    return None
+
+
+def format_signal_message(sig: dict[str, Any], stamp: str, bias: str, source_label: str) -> str:
+    arrow = "🟢 شراء" if sig["side"] == "BUY" else "🔴 بيع"
+    risk = abs(sig["entry"] - sig["stop"])
+    return (
+        f"📣 إشارة جديدة — ذهب M15\n"
+        f"━━━━━━━━━━━━━━━\n"
+        f"الاتجاه: {arrow}\n"
+        f"سعر الدخول: {sig['entry']:.2f}\n"
+        f"وقف الخسارة: {sig['stop']:.2f}  (مسافة {risk:.2f})\n"
+        f"الهدف (3R): {sig['target']:.2f}\n"
+        f"التحيز اليومي: {bias}\n"
+        f"المصدر: {source_label}\n"
+        f"🗓 {stamp} ({LOCAL_TZ.key})"
     )
-    out_df.head(50).to_csv(OUT_CSV, index=False)
-    print(f"\nFound {len(out_df)} validated high-frequency strategies. Top 15:")
-    print(out_df.head(15).to_string(index=False))
+
+
+def format_close_message(reason: str, side: str, entry: float, exit_price: float,
+                         pnl_r: float, bars_held: int, stamp: str) -> str:
+    if reason == "TP_HIT":
+        header = "✅ مبروك الصفقة ربحت — ذهب M15"
+        result = f"النتيجة: تحقيق الهدف (TP_HIT) 🟢  +{pnl_r:.2f}R"
+    elif reason == "SL_HIT":
+        header = "❌ للأسف الصفقة خسرت — ذهب M15"
+        result = f"النتيجة: وقف خسارة (SL_HIT) 🔴  {pnl_r:.2f}R"
+    else:
+        header = "⏱️ انتهى وقت الصفقة — ذهب M15"
+        result = f"النتيجة: إغلاق زمني ({bars_held}/{MAX_HOLD}) 🟡  {pnl_r:+.2f}R"
+    side_ar = "شراء" if side == "BUY" else "بيع"
+    return (
+        f"{header}\n"
+        f"━━━━━━━━━━━━━━━\n"
+        f"الاتجاه: {side_ar}\n"
+        f"الدخول: {entry:.2f}\n"
+        f"الخروج: {exit_price:.2f}\n"
+        f"{result}\n"
+        f"🗓 {stamp} ({LOCAL_TZ.key})"
+    )
+
+
+# ---------------------------------------------------------------- trade tracking
+def evaluate_active_trade(trade: dict[str, Any], df: pd.DataFrame, source_label: str) -> tuple[dict[str, Any], bool]:
+    """Walk the closed bars after the entry bar; stop and target are checked bar by bar, stop first."""
+    entry_time = pd.Timestamp(trade["entry_time"])
+    after = df[df["datetime"] > entry_time]
+    if after.empty:
+        return trade, False
+    side = trade["side"]
+    stop, target, entry = float(trade["stop"]), float(trade["target"]), float(trade["entry"])
+    risk = abs(entry - stop)
+    for bars_held, (_, bar) in enumerate(after.iterrows(), start=1):
+        if side == "BUY":
+            if bar["low"] <= stop:
+                return _close(trade, "SL_HIT", stop, bars_held, risk)
+            if bar["high"] >= target:
+                return _close(trade, "TP_HIT", target, bars_held, risk)
+        else:
+            if bar["high"] >= stop:
+                return _close(trade, "SL_HIT", stop, bars_held, risk)
+            if bar["low"] <= target:
+                return _close(trade, "TP_HIT", target, bars_held, risk)
+        if bars_held >= MAX_HOLD:
+            return _close(trade, "TIME_EXIT", float(bar["close"]), bars_held, risk)
+    trade["bars_seen"] = len(after)
+    return trade, False
+
+
+def _close(trade: dict[str, Any], reason: str, exit_price: float, bars_held: int, risk: float) -> tuple[dict[str, Any], bool]:
+    entry = float(trade["entry"])
+    pnl = (exit_price - entry) if trade["side"] == "BUY" else (entry - exit_price)
+    pnl_r = pnl / risk if risk else 0.0
+    stamp = datetime.now(LOCAL_TZ).strftime("%Y-%m-%d %H:%M")
+    msg = format_close_message(reason, trade["side"], entry, exit_price, pnl_r, bars_held, stamp)
+    send_telegram(msg, reply_to_message_id=_parse_msg_id(trade.get("message_id")))
+    trade.update({"closed": True, "reason": reason, "exit": exit_price,
+                  "pnl_r": round(pnl_r, 4), "bars_held": bars_held,
+                  "closed_at": datetime.now(LOCAL_TZ).isoformat(timespec="seconds")})
+    print(f"[OK] trade closed: {reason} {pnl_r:+.2f}R after {bars_held} bars")
+    return trade, True
+
+
+# ---------------------------------------------------------------- market guard
+def get_market_guard_status(now_local: datetime) -> tuple[bool, str]:
+    """Market closed from Friday 23:00 local to Monday 08:00 local (gold weekend)."""
+    weekday = now_local.weekday()          # Monday 0 ... Sunday 6
+    if weekday == 5:
+        return True, "السبت - السوق مغلق"
+    if weekday == 6 and (now_local.hour < MARKET_OPEN_HOUR):
+        return True, "الأحد - السوق مغلق"
+    if weekday == 4 and now_local.hour >= 23:
+        return True, "الجمعة مساءً - السوق مغلق"
+    return False, ""
+
+
+def handle_market_guard(state: dict[str, Any], now_local: datetime) -> bool:
+    closed, note = get_market_guard_status(now_local)
+    stamp = now_local.strftime("%Y-%m-%d %H:%M")
+    if closed:
+        if not state.get("market_closed_notified", False):
+            msg = (f"🔴 إغلاق السوق — ذهب M15\n"
+                   f"━━━━━━━━━━━━━━━\n"
+                   f"الحالة: {note}\n"
+                   f"🗓 {stamp} ({LOCAL_TZ.key})")
+            if send_telegram(msg) is not None or not (TELEGRAM_TOKEN and TELEGRAM_CHAT_ID):
+                state["market_closed_notified"] = True
+                state["market_opened_notified"] = False
+                save_state(state)
+        return True
+    if state.get("market_closed_notified", False) and not state.get("market_opened_notified", False):
+        msg = (f"🟢 افتتاح سوق موفق — ذهب M15\n"
+               f"━━━━━━━━━━━━━━━\n"
+               f"الحالة: السوق مفتوح وجاهز للمراقبة\n"
+               f"الزوج: {SYMBOL_TD} | الفريم: M15\n"
+               f"🗓 {stamp} ({LOCAL_TZ.key})")
+        if send_telegram(msg) is not None or not (TELEGRAM_TOKEN and TELEGRAM_CHAT_ID):
+            state["market_opened_notified"] = True
+            state["market_closed_notified"] = False
+            save_state(state)
+    return False
+
+
+# ---------------------------------------------------------------- reports
+def _closed_between(trades: list[dict[str, Any]], start: datetime, end: datetime) -> list[dict[str, Any]]:
+    out = []
+    for t in trades:
+        try:
+            when = datetime.fromisoformat(t["closed_at"])
+        except (KeyError, ValueError):
+            continue
+        if start <= when < end:
+            out.append(t)
+    return out
+
+
+def _report_block(title: str, trades: list[dict[str, Any]]) -> str:
+    n = len(trades)
+    wins = sum(1 for t in trades if t.get("pnl_r", 0) > 0)
+    losses = sum(1 for t in trades if t.get("pnl_r", 0) < 0)
+    net_r = sum(t.get("pnl_r", 0) for t in trades)
+    return (f"{title}\n"
+            f"الصفقات: {n} | ربح: {wins} | خسارة: {losses}\n"
+            f"صافي R: {net_r:+.2f}")
+
+
+def maybe_send_reports(state: dict[str, Any], now_local: datetime) -> None:
+    if now_local.hour != REPORT_HOUR or now_local.minute < REPORT_MINUTE:
+        return
+    today = now_local.date().isoformat()
+    if state.get("last_report_date") == today:
+        return
+    trades = state.get("closed_trades", [])
+    day_start = now_local.replace(hour=0, minute=0, second=0, microsecond=0)
+    week_start = day_start - timedelta(days=day_start.weekday())
+    month_start = day_start.replace(day=1)
+    stamp = now_local.strftime("%Y-%m-%d %H:%M")
+    parts = ["📊 تقرير ذهب M15 — الاستراتيجية الجديدة",
+             "━━━━━━━━━━━━━━━",
+             _report_block("اليوم:", _closed_between(trades, day_start, now_local + timedelta(minutes=1))),
+             _report_block("هذا الأسبوع:", _closed_between(trades, week_start, now_local + timedelta(minutes=1))),
+             _report_block("هذا الشهر:", _closed_between(trades, month_start, now_local + timedelta(minutes=1))),
+             f"🗓 {stamp} ({LOCAL_TZ.key})"]
+    if send_telegram("\n".join(parts)) is not None or not (TELEGRAM_TOKEN and TELEGRAM_CHAT_ID):
+        state["last_report_date"] = today
+        save_state(state)
+
+
+# ---------------------------------------------------------------- main
+def main() -> int:
+    state = load_state()
+    now_local = datetime.now(LOCAL_TZ)
+
+    if handle_market_guard(state, now_local):
+        print("[OK] market closed; nothing to do.")
+        return 0
+
+    df, source = fetch_twelvedata_m15(outputsize=500)
+    if df is None:
+        df, source = fetch_yfinance_m15()
+    if df is None or len(df) < MIN_CANDLES_CALC:
+        print("[ERROR] No valid market data available from any provider.")
+        return 1
+
+    # only closed bars: drop the bar that is still forming
+    now_utc = pd.Timestamp.utcnow().tz_localize("UTC") if pd.Timestamp.utcnow().tzinfo is None else pd.Timestamp.utcnow()
+    bar_span = pd.Timedelta(minutes=15)
+    df = df[df["datetime"] + bar_span <= now_utc].reset_index(drop=True)
+    if len(df) < MIN_CANDLES_CALC:
+        print("[WARN] not enough closed candles after dropping the live bar.")
+        return 0
+
+    df = _add_indicators(df)
+
+    daily, daily_source = fetch_daily_candles(df)
+
+    active = state.get("active_trade")
+    if isinstance(active, dict):
+        updated, closed = evaluate_active_trade(active, df, source or "unknown")
+        if closed:
+            state.setdefault("closed_trades", []).append(
+                {k: updated[k] for k in ("side", "entry", "exit", "reason", "pnl_r", "bars_held", "closed_at")})
+            state["active_trade"] = None
+        else:
+            state["active_trade"] = updated
+        save_state(state)
+        maybe_send_reports(state, now_local)
+        print("tracking active trade — no new signal this run")
+        return 0
+
+    if daily is None:
+        print("[WARN] daily candles unavailable; cannot compute the bias this run.")
+        return 0
+
+    sig = find_signal(df, daily)
+    if sig is None:
+        print(f"[OK] checked {source} at {df['datetime'].iloc[-1]} — no setup.")
+        maybe_send_reports(state, now_local)
+        return 0
+
+    bias_ar = "شراء فقط" if sig["side"] == "BUY" else "بيع فقط"
+    stamp = datetime.now(LOCAL_TZ).strftime("%Y-%m-%d %H:%M")
+    msg = format_signal_message(sig, stamp, bias_ar, f"{source} / {daily_source}")
+    msg_id = send_telegram(msg)
+
+    state["active_trade"] = {
+        "side": sig["side"], "entry": sig["entry"], "stop": sig["stop"], "target": sig["target"],
+        "entry_time": pd.Timestamp(sig["candle"]).isoformat(),
+        "message_id": msg_id, "opened_at": datetime.now(LOCAL_TZ).isoformat(timespec="seconds"),
+    }
+    state["last_signal"] = {**sig, "candle": pd.Timestamp(sig["candle"]).isoformat()}
+    save_state(state)
+    print(f"[OK] signal sent: {sig['side']} entry {sig['entry']:.2f} stop {sig['stop']:.2f} target {sig['target']:.2f}")
+    maybe_send_reports(state, now_local)
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

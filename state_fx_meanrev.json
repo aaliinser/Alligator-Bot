@@ -15,5 +15,6 @@
   "weekend_ban_notified": "2027-01-01",
   "night_ban_notified": null,
   "session_open_notified": null,
-  "last_manual_notice": "2027-01-02"
+  "last_manual_notice": "2027-01-02",
+  "last_daily_report": "2027-01-02"
 }
